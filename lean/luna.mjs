@@ -3,7 +3,7 @@ import { sanitizeWorkflowEvidence } from '../src/contracts.mjs';
 import { canonicalModel, DEFAULT_DECISIONS_MODEL } from '../src/openai/pricing.mjs';
 import { decisionRequest, decisionAnswers } from '../src/openai/decision-answers.mjs';
 import { workflowLogicalRequestId, payloadHash } from '../src/openai/idempotent-executor.mjs';
-import { verifiedPayload } from '../src/openai/budget-ledger.mjs';
+import { ACCOUNT, DECISIONS, verifiedPayload } from '../src/openai/budget-ledger.mjs';
 import { digest } from './receipts.mjs';
 
 function plan(task, entries, labels, subject = {}, images = []) {
@@ -22,10 +22,21 @@ export function classify(entries, uses) {
 
 const validPosition = (n) => Number.isSafeInteger(n) && n > 0;
 
-function pageEntries(offers) {
+// Keep every observed row. Only explicit assistance needs selected inputs
+// and image bytes. Their order on this page is independent of the wire order.
+export function planOffers(card, input, prepare = false) {
+  if (prepare && !text(input.reason)) throw Error('请说明货源辅助能解决的具体问题');
+  const prior = card.offerPages?.find((p) => p.key === input.page);
+  if (prior && !input.offers && prior.rows.some((r) => r.thumbnailHash))
+    throw Error('该页含图，请接续原请求或附原缩略图核对，不能改成无图重发');
+  const ref = input.ref ?? prior?.ref;
+  const offers = input.offers ?? prior?.rows;
   if (!Array.isArray(offers)) throw Error('缺货源列表');
+  if (prepare && input.positions !== undefined && !Array.isArray(input.positions)) throw Error('缺货源位置列表');
+  const wanted = prepare && input.positions && new Set(input.positions);
+  const selected = prepare && [];
   const positions = new Set();
-  return Array.from(offers, (row, i) => {
+  const rows = Array.from(offers, (row, i) => {
     if (!isPlainObject(row)) throw Error('缺货源记录');
     const { offer: id, position = i + 1, loaded = null } = row;
     const offer = Number.isSafeInteger(id) ? String(id) : text(id) && id.trim();
@@ -33,46 +44,23 @@ function pageEntries(offers) {
     if (!validPosition(position) || positions.has(position)) throw Error('货源原页位置无效或重复');
     positions.add(position);
     if (loaded !== null && typeof loaded !== 'boolean') throw Error('货源加载状态无效');
-    const entry = { offer, position, loaded };
-    for (const field of ['title', 'unit', 'price', 'moq', 'variant', 'kit', 'factory', 'thumbnail'])
+    const entry = { offer, position, loaded, seen: true, sent: false, inspected: false };
+    for (const field of ['title', 'unit', 'price', 'moq', 'variant', 'kit', 'factory'])
       if (row[field] !== undefined) entry[field] = row[field];
+    if (loaded !== false) {
+      if (row.thumbnail != null) entry.thumbnailHash = digest(row.thumbnail);
+      if (prepare && (!wanted || wanted.has(position))) selected.push({ ...entry, thumbnail: row.thumbnail });
+    }
     return entry;
-  });
-}
-
-// Persist rows only. Seeing an offer proves neither dispatch nor inspection.
-export function offerPage(offers) {
-  const page = pageEntries(offers).sort((a, b) => a.position - b.position);
-  const rows = page.map(({ thumbnail, ...row }) => ({
-    ...row, seen: true, sent: false, inspected: false,
-    ...(thumbnail != null && row.loaded !== false && { thumbnailHash: digest(thumbnail) }),
-  }));
-  return {
-    rows: sanitizeWorkflowEvidence(rows, '1688'),
-    select(positions) {
-      if (positions !== undefined && !Array.isArray(positions)) throw Error('缺货源位置列表');
-      const wanted = positions && new Set(positions);
-      const selected = page.filter((row) => row.loaded !== false && (!wanted || wanted.has(row.position)));
-      if (wanted && selected.length !== positions.length) throw Error('待送货源未登记、位置重复或未加载');
-      return selected;
-    },
-  };
-}
-
-// Bind the page separately from the normalized request. The local page can
-// change position or contain additional rows while a paid answer is reused.
-export function planOffers(card, input, prepare = false) {
-  if (prepare && !text(input.reason)) throw Error('请说明货源辅助能解决的具体问题');
-  const prior = card.offerPages?.find((p) => p.key === input.page);
-  const ref = input.ref ?? prior?.ref;
-  if (prior && !input.offers && prior.rows.some((r) => r.thumbnailHash))
-    throw Error('该页含图，请接续原请求或附原缩略图核对，不能改成无图重发');
-  const page = offerPage(input.offers ?? prior?.rows);
-  const key = digest([card.spec, ref?.sha256, page.rows]);
-  if (!page.rows.length || (input.page && input.page !== key)) throw Error('货源页与本版登记不符');
-  const order = prepare && supplierOrder(card.spec, page.select(input.positions));
-  if (prepare && !order) throw Error('没有能送入模型的货源');
-  return { page: { key, ref, rows: page.rows }, order: order && { ...order, page: key } };
+  }).sort((a, b) => a.position - b.position);
+  const safe = sanitizeWorkflowEvidence(rows, '1688');
+  const key = digest([card.spec, ref?.sha256, safe]);
+  if (!safe.length || (input.page && input.page !== key)) throw Error('货源页与本版登记不符');
+  const page = { key, ref, rows: safe };
+  if (!prepare) return { page, order: false };
+  if (wanted && selected.length !== input.positions.length) throw Error('待送货源未登记、位置重复或未加载');
+  if (!selected.length) throw Error('没有能送入模型的货源');
+  return { page, order: supplierOrder(card.spec, selected, key) };
 }
 
 export function receivedOffers(ledger, task, page, ref) {
@@ -86,15 +74,13 @@ export function receivedOffers(ledger, task, page, ref) {
   return rows;
 }
 
-export function supplierOrder(spec, offers) {
+function supplierOrder(spec, offers, page) {
   // Canonical order keeps question and image numbers stable across page reordering.
-  const ordered = pageEntries(offers).sort((a, b) => (a.offer < b.offer ? -1 : a.offer > b.offer ? 1 : 0));
-  if (!ordered.length) return null;
+  const ordered = offers.sort((a, b) => (a.offer < b.offer ? -1 : a.offer > b.offer ? 1 : 0));
   const images = [],
     factories = new Map(),
     sources = [];
-  const rows = ordered.map(({ offer: key, title, unit, price, moq, variant, kit, thumbnail, factory, loaded }) => {
-    if (loaded === false) throw Error('货源未加载');
+  const rows = ordered.map(({ offer: key, title, unit, price, moq, variant, kit, thumbnail, factory }) => {
     const input = { title, unit, price, moq, variant, kit };
     // A later identification of a duplicate supplier changes local ordering only.
     if (text(factory)) {
@@ -112,7 +98,7 @@ export function supplierOrder(spec, offers) {
     kit: spec.components,
     description: spec.description,
   };
-  return { ...plan('lean-offer', rows, null, subject, images), sources, positions: ordered.map((row) => row.position) };
+  return { ...plan('lean-offer', rows, null, subject, images), sources, positions: ordered.map((row) => row.position), page };
 }
 
 export function readDecision(db, plan, id) {
@@ -139,8 +125,8 @@ export function readDecision(db, plan, id) {
   // attempt. A caller citing a receipt must match that precise attempt.
   if (id === undefined && !saved) return null;
   if (
-    saved?.account_scope !== 'openai-default' ||
-    saved.endpoint !== '/v1/decisions' ||
+    saved?.account_scope !== ACCOUNT ||
+    saved.endpoint !== DECISIONS ||
     saved.model !== DEFAULT_DECISIONS_MODEL ||
     (id !== undefined && saved.attempt_id !== id) ||
     saved.status !== 'completed' ||

@@ -1,45 +1,24 @@
 import { realpathSync } from 'node:fs';
 import { inspectMcpReceiptBilling, unwrapMcpEnvelope } from '../src/adapters/mcp-envelope.mjs';
 import { spApiObservationSpec, validateProviderCall } from '../src/provider-guards.mjs';
-import { executeIdempotentTask, workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
-import { DEFAULT_DECISIONS_MODEL } from '../src/openai/decision-answers.mjs';
+import { executeIdempotentTask } from '../src/openai/idempotent-executor.mjs';
 import { hasCurrentSchema, BUDGET_SCHEMA, SELECTION_SCHEMA } from '../src/sqlite-connection.mjs';
-import { digest, ledgerFile, quotaBody, receipt, ordinaryFields, ordinaryQuery, ordinaryPage, newcomerQuery, readStatus, spReadStatus } from './receipts.mjs';
+import { digest, ledgerFile, quotaBody, receipt, refreshIssue, pricingFields, ordinaryFields, ordinaryQuery,
+  ordinaryPage, newcomerQuery, readStatus, spReadStatus } from './receipts.mjs';
 import { lookup, pending } from './locks.mjs';
-import { connectLocalMcp, supportsRead } from './local-mcp.mjs';
+import { allowsRead, connectLocalMcp, readUnits, supportsRead } from './local-mcp.mjs';
 import { readDecision } from './luna.mjs';
 import { batchStatus as batch, dispatchGrant, inspectPage, matchesQuestion, spUnavailable } from './batch.mjs';
 import { listingFields, refreshTarget } from './domestic-us.mjs';
-import { accessReady, current, get, batchResearch } from './progress.mjs';
-import { checkThirdTerm, needsAllNewCheck, unattachedPages } from './comparison.mjs';
+import { accessReady, current, get, batchResearch, supplyLead } from './progress.mjs';
+import { checkThirdTerm, purchaseGaps, unattachedPages } from './comparison.mjs';
 import { matureForPricing, peerHistoryAllowed } from './prices.mjs';
 import { checkResearchRead } from './assessment.mjs';
-import { bindsSelection } from './research-evidence.mjs';
+import { bindsSelection, wordKey } from './research-evidence.mjs';
 import { isUnitCatalog, unitRequest, unitStatus } from './fees/evidence.mjs';
 import { profitable } from './sourcing.mjs';
 
 const batchStatus = (db, ledger, id, input, grant) => batch(db, ledger, id, input, undefined, undefined, grant, true);
-const discovery = new Set([
-  'asin_list',
-  'category_search',
-  'category_stats_list',
-  'keyword_aba_list',
-  'keyword_batch_info',
-  'external_call',
-]);
-const costs = new Set(['keepa_trend', 'category_demand_report', 'sp_api_read_only', 'asin_detail']);
-const research = new Set([
-  'asin_review_list',
-  'keyword_asin_list',
-  'keyword_batch_info',
-  'keyword_trend',
-  'keyword_google_trend',
-  'category_report_detail',
-  'asin_list',
-  'market_assess_keyword_promotion',
-  'market_get_asin_keyword_signals',
-  'ops_get_listing_traffic_overview',
-]);
 
 // Only a future authorized host can supply an open shared store and the
 // dispatch check. The replay CLI deliberately has neither a grant nor a sender.
@@ -152,13 +131,13 @@ function readIssue(request, card) {
   if (!supportsRead(provider, tool)) return '只读方法与来源不符';
   const issue = validateProviderCall(provider, tool, params).issues[0];
   if (issue) return issue;
-  if (tool === 'asin_list' && (card?.step === 'pricing' || card?.pendingComparison) && !ordinaryFields(params))
+  if (tool === 'asin_list' && card?.step === 'pricing' && !ordinaryFields(params))
     return '核对普通页的产品词、销量降序和首页参数';
 }
 
 function requiredStage(request, card, ledger) {
   const { tool, provider, params } = request;
-  if (!card && request.route >= 1 && request.route <= 5 && discovery.has(tool)) return 'discovery';
+  if (!card && request.route >= 1 && request.route <= 5 && allowsRead(tool, 'discovery')) return 'discovery';
   if (card?.step === 'refresh' && digest(request) === digest(refreshTarget(card.asin))) return 'refresh';
   if (card && ['spec', 'pricing', 'sourcing'].includes(card.step) && restrictionRead(request, card)) {
     if (card.access?.status === 'prohibited') throw Error('商品已禁售，停止派发');
@@ -171,30 +150,25 @@ function requiredStage(request, card, ledger) {
   if (provider === 'sp_api' && params?.endpoint === 'listingsRestrictions_getListingsRestrictions')
     throw Error('准入必须对应目标子体和新品');
   if (card && tool === 'keepa_trend' && params.asin !== card.asin &&
-      (!card.prices?.peers.some((p) => p.asin === params.asin) ||
+       (!card.prices?.peers.some((p) => p.asin === params.asin) || purchaseGaps(card).length ||
        !peerHistoryAllowed(ledger, card, params.asin) ||
        (card.reads?.some((r) => r.tool === 'ops_get_asin_sales_list') && !card.prices.sif)))
     throw Error('先锁定同版可比样本，不能另选子体查询历史');
   if (tool === 'ops_get_asin_sales_list') {
     const child = params.asins?.[0];
-    if (provider !== 'sif' || !['pricing', 'sourcing'].includes(card?.step) ||
-        !card.prices?.sifCandidates?.includes(child) || !request.gap?.reason?.trim() ||
+    if (provider !== 'sif' || card?.step !== 'pricing' ||
+        !purchaseGaps(card).includes(child) || !request.gap?.reason?.trim() ||
         card.reads?.some((r) => r.tool === tool) || !peerHistoryAllowed(ledger, card) ||
-        card.sifUnavailable || !Array.isArray(params.asins) || params.asins.length !== 1 ||
+        !Array.isArray(params.asins) || params.asins.length !== 1 ||
         params.country !== 'US' || params.dimension !== 'asin' || params.timePieceType !== 'latelyDay' ||
         params.timePieceValue !== '30' || params.pageNum !== 1 || params.pageSize !== 100 ||
         Object.keys(params).some((key) => !['asins','country','dimension','timePieceType','timePieceValue','pageNum','pageSize'].includes(key)))
       throw Error('仅在历史取样前，对缺少购买证据且会改变取样的子体补一次');
     return card.step;
   }
-  if (
-    card?.step === 'research' &&
-    profitable(card) &&
-    research.has(tool)
-  )
-    return 'research';
-  if (['pricing', 'sourcing'].includes(card?.step) && costs.has(tool)) return card.step;
-  if (tool === 'asin_list' && (card?.step === 'pricing' || card?.pendingComparison) && ordinaryQuery(params)) return 'pricing';
+  if (card?.step === 'research' && profitable(card) && allowsRead(tool, 'research')) return 'research';
+  if (['pricing', 'sourcing'].includes(card?.step) && allowsRead(tool, 'cost')) return card.step;
+  if (tool === 'asin_list' && card?.step === 'pricing' && ordinaryQuery(params)) return 'pricing';
   throw Error('当前步骤不能发起该查询');
 }
 
@@ -203,31 +177,27 @@ function requiredStage(request, card, ledger) {
 function priorPage(ledger, card, request, reads, db) {
   if (request.tool !== 'asin_list') return;
   const { params } = request;
-  const word = (value) => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
   const supplement = card.step === 'research';
   if (supplement && !newcomerQuery(params, card.asOf)) throw Error('只能补同词新品页');
   const pages = card.pages.map((ref) => ordinaryPage(ledger, ref.id));
-  const keyword = word(params.keyword);
-  const page = pages.find((p) => word(p.keyword) === keyword);
+  const keyword = wordKey(params.keyword);
+  const page = pages.find(p => wordKey(p.keyword) === keyword);
   if (supplement && (!page?.page?.hasMore || page.keyword !== params.keyword))
     throw Error('新品页必须对应未到末页的同词普通页');
   if (!supplement && page) return { status: 'reuse', id: page.ref.id };
   const relevant = reads.filter((item) => item.tool === 'asin_list' &&
     (supplement ? item.step === 'research' : ['pricing', 'sourcing'].includes(item.step)));
   const history = relevant.filter((item) => item.asin === card.asin);
-  const prior = history.find((item) => word(item.keyword) === keyword);
+  const matches = item => wordKey(item.keyword) === keyword;
+  const other = relevant.find(item => item.asin !== card.asin && matches(item));
+  const prior = history.find(matches) ?? (supplement && other);
   if (prior) {
     if (prior.status === 'completed') receipt(ledger, prior.id, prior.tool, prior.provider);
     return { status: prior.status === 'completed' ? 'reuse' : 'held', id: prior.id };
   }
-  const other = relevant.find((item) => item.asin !== card.asin && word(item.keyword) === keyword);
-  if (supplement) {
-    if (!other) return;
-    if (other.status === 'completed') receipt(ledger, other.id, other.tool, other.provider);
-    return { status: other.status === 'completed' ? 'reuse' : 'held', id: other.id };
-  }
-  const existing = new Map(pages.map((p) => [word(p.keyword), p.ref.id]));
-  for (const item of history) existing.set(word(item.keyword), item.id);
+  if (supplement) return;
+  const existing = new Map(pages.map(p => [wordKey(p.keyword), p.ref.id]));
+  for (const item of history) existing.set(wordKey(item.keyword), item.id);
   if (existing.size >= 3) throw Error('产品词用尽');
   if (existing.size === 2)
     checkThirdTerm(
@@ -246,7 +216,7 @@ function priorPage(ledger, card, request, reads, db) {
   for (const row of pagesInBatch) ids.add(row.id);
   for (const id of ids) {
     const saved = ordinaryPage(ledger, id);
-    if (saved.ref.day === card.asOf && word(saved.keyword) === keyword) return { status: 'reuse', id };
+    if (saved.ref.day === card.asOf && wordKey(saved.keyword) === keyword) return { status: 'reuse', id };
   }
 }
 
@@ -264,19 +234,33 @@ function recordRead(db, card, request, id, question) {
   const { provider, tool } = request;
   const entry = { id, question, version: card.version, step: card.step, provider, tool, at: Date.now() };
   if (card.step === 'refresh') {
-    const path = '$.members.' + card.asin;
-    const saved = db.prepare(`UPDATE rehearsals SET state=json_set(state,?,json_array(json(?)))
-      WHERE id=? AND json_extract(state,?) IS NULL AND json_extract(state,?) IS NULL
-        AND json_extract(state,'$.final') IS NULL`)
-      .run(path + '.reads', JSON.stringify(entry), card.batch, path + '.reads', path + '.id');
-    if (!saved.changes) throw Error('已有目标原件或选款问题已变，保留原登记');
+    // Append once for the whole group. A proved pre-send cancellation
+    // stays in the trace when the surviving children next request data.
+    const append = db.prepare(`UPDATE rehearsals SET state=json_insert(
+      json_insert(state,?,json_array()),?,json(?))
+      WHERE id=? AND state->'$.final' IS NULL AND json_extract(state,?) IS NULL AND json_extract(state,?) IS ?`);
+    db.exec('SAVEPOINT refresh');
+    try {
+      for (const t of card.targets) {
+        const path = '$.members.' + t.asin;
+        const saved = append.run(path + '.reads', path + '.reads[#]', JSON.stringify({ ...entry, question: t.cardQuestion }),
+          card.batch, path + '.id', path + '.reads[#-1].id', t.prior ?? null);
+        if (!saved.changes) throw Object.assign(Error('已有目标原件或选款问题已变，保留原登记'),
+          { code: 'READ_STOPPED', not_dispatched: true });
+      }
+    } catch (error) {
+      db.exec('ROLLBACK TO refresh');
+      throw error;
+    } finally {
+      db.exec('RELEASE refresh');
+    }
     card.reads = [entry];
     return;
   }
   if (tool === 'asin_list') Object.assign(entry, { keyword: request.params.keyword, gap: request.gap });
   if (tool === 'ops_get_asin_sales_list') Object.assign(entry, { child: request.params.asins[0], reason: request.gap.reason });
   if (card.step === 'research' && request.evidence) {
-    const keys = ['keywords', 'mainKeyword', 'brandKeywords', 'trendGap', 'typePages', 'sameType', 'inherited'];
+    const keys = ['keywords', 'mainKeyword', 'brandKeywords', 'trendGap', 'typePages', 'sameType', 'inherited', 'marketComplete'];
     entry.evidence = Object.fromEntries(keys.filter((key) => request.evidence[key] !== undefined)
       .map((key) => [key, request.evidence[key]]));
   }
@@ -298,10 +282,13 @@ function pricePrerequisite(ledger, { tool, params }, card) {
   const returns = tool === 'category_demand_report';
   if (needsPackageCheck(ledger, tool, card))
     return '先核当前销售单位的美站包裹与净重矛盾，有新依据后再查';
+  if ((returns || (tool === 'keepa_trend' && !target)) &&
+      card.step === 'sourcing' && card.prices?.options.length && !supplyLead(card))
+    return '已有可支持的达线价，先核具体货源规格与销售单位，再补竞品历史和退货率';
   if (!target && !returns) return;
-  if (needsAllNewCheck(ledger, card))
+  if (card.prices?.temporary && unattachedPages(ledger, card).length)
     return '先核新增普通页，确认仍适用全新品临时价';
-  if (returns) return card.prices?.options.length ? null : '同套目标或竞品有可靠达线价后再查退货率';
+  if (returns) return card.step === 'sourcing' && card.prices?.options.length ? null : '先锁可比名单，同套有可靠达线价后再查退货率';
   if (card.prices) return card.prices.target ? null : '本版目标不参与定价，仅查已选竞品';
   if (!matureForPricing(card.target, card.asOf)) return '先核普通页可比范围，确认目标是否参与定价';
 }
@@ -341,22 +328,17 @@ async function executeRead(store, client, request, grant, card, stage) {
     spec.tool_version = '2020-12-01';
     spec.params.parameters.includedData = [...new Set(['attributes', ...fields.filter((k) => k !== 'dimensions')])];
   }
+  const units = readUnits(tool, params);
   if (provider === 'sellersprite') {
     if (stage === 'pricing' && tool === 'asin_list') {
       const { includeFields, includefields, ...query } = params;
-      spec.params = { ...query, includeFields: [...new Set([
-        ...(includeFields ?? includefields ?? listingFields), 'asin', 'parent', 'title', 'sku',
-        'price', 'availableDate', 'fulfillment', 'monthlySales', 'monthlySalesScope',
-        'bestSellingVariant', 'variations', 'reviewCount', 'amzUnit', 'amzUnitDate',
-      ])] };
+      const fields = includeFields ?? includefields ?? listingFields;
+      spec.params = { ...query, includeFields: [...new Set([...fields, ...pricingFields])] };
     }
     spec.tool_version = 'v2';
-    spec.estimated_ss_mcp_units =
-      tool === 'asin_review_list' ? Math.ceil((params.size ?? 100) / 20) : tool === 'external_call' ? 2 : 1;
-  } else if (provider === 'sif') spec.estimated_sif_units =
-    tool === 'ops_get_asin_sales_list' ? 1 : tool === 'market_assess_keyword_promotion' ? 4 : 3;
+    spec.estimated_ss_mcp_units = units;
+  } else if (provider === 'sif') spec.estimated_sif_units = units;
   else if (provider !== 'sp_api') throw Error('未授权此来源');
-  const units = spec.estimated_ss_mcp_units ?? spec.estimated_sif_units;
   if (units != null && (!Number.isSafeInteger(units) || units < 1)) throw Error('未核准请求额度');
   // Existing receipts and holds win even when a new paid read would be premature.
   const wait = pricePrerequisite(db, request, card);
@@ -418,23 +400,24 @@ export async function readBatch(db, store, client, id, input, grant) {
   return readItem(db, store, client, id, input, grant);
 }
 
-async function readItem(db, store, client, id, input, grant, group) {
-  assertOpen(store.db, grant);
-  const plan = batchStatus(db, store.db, id);
-  if (
-    (plan.mode === 'replay' && (!grant.fixture || store.db.location())) ||
-    plan.batch !== grant.batch ||
-    plan.asOf !== grant.day ||
-    !matchesQuestion(plan, { ...input, op: 'read' }) ||
-    !plan.remainingMs ||
-    ['paused', 'registered', 'settle', 'report'].includes(plan.action)
-  )
+function readPlan(db, ledger, id, input, grant) {
+  assertOpen(ledger, grant);
+  const plan = batchStatus(db, ledger, id);
+  if (plan.batch !== grant.batch || plan.asOf !== grant.day || !matchesQuestion(plan, input) ||
+      (plan.mode === 'replay' && (!grant.fixture || ledger.location())) ||
+      !plan.remainingMs || ['paused', 'registered', 'settle', 'report'].includes(plan.action))
     throw Error('批次、许可或问题不符');
-  const permission = dispatchGrant(db, store.db, grant, input.asin, input.cardQuestion);
-  let attempt, card, stage;
+  return plan;
+}
+
+async function readItem(db, store, client, id, input, grant, group) {
+  const plan = readPlan(db, store.db, id, { ...input, op: 'read' }, grant);
+  let permission = dispatchGrant(db, store.db, grant, input.asin, input.cardQuestion);
+  let attempt, card, stage, refresh;
   if (input.asin) {
     const task = plan.tasks.find((t) => t.asin === input.asin);
     if ((!task?.id && task?.step !== 'refresh') || task.question !== input.cardQuestion) throw Error('商品问题已变化');
+    if (task.step === 'refresh' && input.request === undefined) input = { ...input, request: refreshTarget(input.asin) };
     const binding = task.id && (group ?? readCard(db, store.db, task));
     card = task.id ? binding.original ?? get(db, task.id, store.db) :
       { step: 'refresh', batch: id, asin: input.asin, asOf: plan.asOf };
@@ -449,11 +432,20 @@ async function readItem(db, store, client, id, input, grant, group) {
     if (binding) permission.check = groupGuard(tool => dispatchGrant(db, store.db, grant, input.asin, binding.question(tool)));
     permission.recordRead = (row) => {
       recordRead(db, card, input.request, row, input.cardQuestion);
-      binding?.record(row);
+      (binding || group)?.record(row);
     };
     if (card.step === 'refresh') {
-      const prior = plan.reads.find((r) => r.asin === input.asin && r.step === 'refresh');
-      if (prior) return { status: 'held', id: prior.id };
+      const prior = task.refresh;
+      if (prior && prior.status !== 'not_sent') return { status: prior.status === 'requested' ? 'held' : prior.status, id: prior.id };
+      card.targets = (group?.targets ?? [input]).map(t => {
+        const current = plan.tasks.find(row => row.asin === t.asin);
+        if (current?.question !== t.cardQuestion || !current.request) throw Error('刷新任务已变化');
+        return { ...t, prior: current.refresh?.id };
+      });
+      const checks = card.targets.map((t, i) => i
+        ? dispatchGrant(db, store.db, grant, t.asin, t.cardQuestion).check : permission.check);
+      permission.check = groupGuard(() => checks.every(check => check()));
+      refresh = refreshTarget(...card.targets.map(t => t.asin));
     }
     const prior = card.id && priorPage(store.db, card, input.request, plan.reads, db);
     if (prior) {
@@ -469,6 +461,8 @@ async function readItem(db, store, client, id, input, grant, group) {
       if (page.status === 'held') return { status: 'held', id: page.id };
       throw Error('仅可派发尚未取得的接口页');
     }
+    if (!plan.supply.discovery || (page.optional && !plan.supply.optional))
+      return { status: 'not_sent', reason: '已停止可选扩搜' };
     const reason = readIssue(page.request);
     if (reason) return { status: 'not_sent', reason };
     stage = requiredStage(page.request, null, store.db);
@@ -478,8 +472,9 @@ async function readItem(db, store, client, id, input, grant, group) {
     attempt = draft.attempts.at(-1);
     if (attempt.status !== 'requested') throw Error('请求已存在');
   }
-  const request = attempt?.request ?? input.request;
+  const request = attempt?.request ?? refresh ?? input.request;
   try {
+    if (attempt?.optional) permission = dispatchGrant(db, store.db, grant, null, null, true);
     const result = await executeRead(store, client, request, permission, card, stage);
     if (result.status === 'paused') throw Error('权限、额度或暂停状态不允许派发');
     if (request.provider === 'sp_api' && result.status === 'held' &&
@@ -488,7 +483,7 @@ async function readItem(db, store, client, id, input, grant, group) {
       throw Error('必要 SP-API 已有失败或未决原件，不重发');
     }
     if (card && result.status === 'reuse' && !recorded(card.id ? get(db, card.id) : card, result.id)) {
-      if (card.id) permission.check();
+      permission.check();
       permission.recordRead(result.id);
     }
     if (card && result.status === 'reuse' && restrictionRead(request, card)) {
@@ -499,8 +494,16 @@ async function readItem(db, store, client, id, input, grant, group) {
           answer: { id: card.id, question: task.question } }, grant);
       return { ...result, access: task?.access };
     }
+    if (stage === 'refresh' && result.status === 'reuse')
+      result.issue = refreshIssue(store.db, result.id, card.asin, grant.day);
     return { ...result, key: attempt?.key };
   } catch (error) {
+    if (attempt?.optional && error.code === 'DISCOVERY_FULL' && error.not_dispatched) {
+      const current = batchStatus(db, store.db, id);
+      batchStatus(db, store.db, id, { question: current.question, op: 'unavailable', key: attempt.key,
+        cancelled: true, reason: '已停止可选扩搜' }, grant);
+      return { status: 'not_sent', key: attempt.key, reason: '已停止可选扩搜' };
+    }
     if (error.code === 'INELIGIBLE_READ' || (error.not_dispatched && error.code === 'READ_STOPPED')) throw error;
     // The tool list or its schema rejected this request before a reservation.
     // Preserve the gap without treating it as zero results or a billing stop.
@@ -546,9 +549,8 @@ function readCard(db, ledger, task) {
   const original = get(db, task.id, ledger);
   if (current(original).question !== task.question) throw Error('商品问题已变化');
   const added = new Set();
-  const stored = ledger.prepare('SELECT status,payload_sha256,billing_status FROM api_request_ledger WHERE rowid=?');
   const version = (card) => digest([card.revision, card.frozen, card.superseded, card.offerPages?.map((p) => p.key),
-    (card.reads ?? []).filter((r) => r.version !== original.version || !added.has(r.id)).map((r) => [r, stored.get(r.id)])]);
+    (card.reads ?? []).flatMap((r, i) => r.version === original.version && added.has(r.id) ? [] : [[r, card.receipts?.[i]]])]);
   const expected = version(original);
   return {
     original,
@@ -585,24 +587,27 @@ const peerHistory = ({ tool, params }, asin) => tool === 'keepa_trend' && params
 const usesPeerSample = (request, asin) => request.tool === 'ops_get_asin_sales_list' || peerHistory(request, asin);
 
 export async function readGroup(db, store, id, input, grant, connect = connectReads) {
-  assertOpen(store.db, grant);
-  if (connect !== connectReads && (!grant.fixture || db.location() || store.db.location()))
+  if (connect !== connectReads && (!grant?.fixture || db.location() || store.db.location()))
     throw Error('替身仅可用于内存样例');
-  const plan = batchStatus(db, store.db, id);
-  if (input.op !== 'reads' || !Array.isArray(input.items) || !input.items.length ||
-      input.question !== plan.question || id !== grant.batch || plan.asOf !== grant.day ||
-      !plan.remainingMs || ['paused', 'settle', 'report', 'registered'].includes(plan.action))
-    throw Error('缺少可派发的同组任务或批次已变化');
+  if (input.op !== 'reads' || !Array.isArray(input.items) || !input.items.length) throw Error('缺少同组任务');
+  const plan = readPlan(db, store.db, id, input, grant);
   const cards = new Map();
+  const results = [];
   const rows = input.items.map(({ asin, cardQuestion, request }, index) => {
     const task = plan.tasks.find((t) => t.asin === asin);
-    if (!task?.id || task.question !== cardQuestion) throw Error('商品问题已变化');
-    if (!cards.has(asin)) cards.set(asin, readCard(db, store.db, task));
-    return { index, asin, provider: request?.provider, tool: request?.tool, request,
+    if ((!task?.id && task?.step !== 'refresh') || task.question !== cardQuestion) {
+      results[index] = { asin, provider: request?.provider, tool: request?.tool, status: 'not_sent', reason: '商品问题已变化' };
+      return;
+    }
+    if (!cards.has(asin)) cards.set(asin, task.id ? readCard(db, store.db, task) :
+      { original: task, question: () => cardQuestion });
+    if (task.step === 'refresh' && request === undefined) request = refreshTarget(asin);
+    return { index, asin, cardQuestion, provider: request?.provider, tool: request?.tool, request,
       reason: readIssue(request, cards.get(asin).original) };
-  });
-  const results = [];
-  for (const [asin, jobs] of Map.groupBy(rows, (row) => row.asin)) {
+  }).filter(Boolean);
+  if (!rows.length) throw Error('商品问题已变化');
+  const cases = Map.groupBy(rows, row => row.asin);
+  for (const [asin, jobs] of cases) {
     const card = cards.get(asin).original;
     const pages = jobs.filter(r => r.tool === 'asin_list');
     if (pages.some(r => r.reason)) {
@@ -610,20 +615,30 @@ export async function readGroup(db, store, id, input, grant, connect = connectRe
         row.reason = '先纠正同款普通页参数，再核定价样本';
     }
     const ready = jobs.filter(r => !r.reason);
-    for (const row of ready) requiredStage(row.request, card, store.db);
     if ((pages.length && ready.some(r => usesPeerSample(r.request, asin))) ||
-        (jobs.some(r => r.tool === 'ops_get_asin_sales_list') && ready.some(r => peerHistory(r.request, asin))))
-      throw Error('同款普通页、购买缺口和竞品历史价须依次核实');
+        (jobs.some(r => r.tool === 'ops_get_asin_sales_list') && ready.some(r => peerHistory(r.request, asin)))) {
+      const reason = '同款普通页、购买缺口和竞品历史价须依次核实';
+      if (cases.size === 1) throw Error(reason);
+      for (const row of ready) row.reason = reason;
+    }
+    // For mixed cases readItem validates each stage independently.
+    if (cases.size === 1) for (const row of ready) requiredStage(row.request, card, store.db);
     if (pages.length && card.prices?.temporary) {
       // Resolve each page before this provisional target, including schema
       // refusals learned only after connection. Preserve caller result order.
       const targets = ready.filter(r => r.tool === 'keepa_trend');
       for (const row of targets) row.pages = pages;
       const ordered = [...pages, ...targets];
-      const slots = ordered.map(r => r.index).sort((a, b) => a - b);
+      const slots = ordered.map(r => rows.indexOf(r)).sort((a, b) => a - b);
       slots.forEach((slot, i) => { rows[slot] = ordered[i]; });
     }
   }
+  // Combine only ready, explicitly submitted single-child refresh tasks.
+  // Existing originals and holds go through the ordinary single-item path.
+  const refreshes = rows.filter(r => !r.reason && cards.get(r.asin).original.step === 'refresh' &&
+    cards.get(r.asin).original.request && digest(r.request) === digest(refreshTarget(r.asin)) &&
+    lookup(store.db, { ...r.request, day: grant.day }).status === 'absent');
+  const targets = [...new Map(refreshes.map(r => [r.asin, r])).values()];
   const permission = dispatchGrant(db, store.db, grant);
   permission.check = groupGuard(permission.check);
   // One lane per provider, retaining the native SellerSprite send queue.
@@ -635,11 +650,13 @@ export async function readGroup(db, store, id, input, grant, connect = connectRe
     const open = async () => client ??= await (grant.measure ? grant.measure('connection', dial) : dial());
     try {
       for (const { index, asin, tool, request, reason, pages } of jobs) {
+        if (results[index]) continue;
+        const joined = refreshes.length > 1 && index === refreshes[0].index ? targets : undefined;
         const card = cards.get(asin);
         let row;
         const record = (receiptId) => {
           row = receiptId;
-          card.record(receiptId);
+          card.record?.(receiptId);
         };
         const item = { asin, provider, tool };
         if (reason || pages?.some(p => results[p.index]?.status !== 'reuse')) {
@@ -648,14 +665,23 @@ export async function readGroup(db, store, id, input, grant, connect = connectRe
         }
         try {
           const query = { asin, request, question: input.question, cardQuestion: card.question() };
-          const answer = await readItem(db, store, open, id, query, grant, { question: card.question, record });
-          results[index] = { ...item, ...answer };
+          const answer = await readItem(db, store, open, id, query, grant, { question: card.question, record, targets: joined });
+          results[index] = joined && !row && answer.status === 'held' &&
+            lookup(store.db, { ...request, day: grant.day }).id !== answer.id
+            ? { ...item, status: 'not_sent', reason: '同组其他款已有登记，核实剩余缺口' }
+            : { ...item, ...answer };
         } catch (error) {
           const state = row ? readStatus(store.db, row, provider) : 'not_sent';
           const status = ['failed', 'not_sent'].includes(state) ? state : 'held';
           results[index] = { ...item, id: row, status,
             reason: status === 'failed' ? '请求已失败，保留原件不重发' : status === 'held' ? '保留原登记，核对回执与实际费用' :
               error.code === 'INELIGIBLE_READ' ? '补查条件未满足' : '请核对当前问题、连接与停机状态' };
+        }
+        if (joined && row) for (const child of refreshes) {
+          if (child.index === index) continue;
+          const reply = { ...results[index], asin: child.asin };
+          if (reply.status === 'reuse') reply.issue = refreshIssue(store.db, row, child.asin, grant.day);
+          results[child.index] = reply;
         }
       }
     } finally {
@@ -670,23 +696,16 @@ export async function decideWithLuna(client, plan, grant) {
   if (!plan) return [];
   const db = client.ledger.db;
   assertOpen(db, grant);
-  if (
-    !hasCurrentSchema(db, BUDGET_SCHEMA) ||
-    !['lean-use', 'lean-offer'].includes(plan.task) ||
-    plan.request.model !== DEFAULT_DECISIONS_MODEL ||
-    !plan.request.questions ||
-    plan.logicalRequestId !== workflowLogicalRequestId(plan.task, plan.input, plan.request) ||
-    (plan.task === 'lean-offer' && grant.card?.step !== 'sourcing')
-  )
+  const { task, input, request, logicalRequestId } = plan;
+  if (!hasCurrentSchema(db, BUDGET_SCHEMA) || !logicalRequestId || !request.questions ||
+      (task === 'lean-offer' && grant.card?.step !== 'sourcing'))
     throw Error('Luna 任务或步骤不符');
+  // The executor verifies the task, model and exact request ID before even looking it up.
   const outcome = await executeIdempotentTask({
     client,
-    task: plan.task,
-    request: plan.request,
-    input: plan.input,
+    task, input, request, logicalRequestId,
     policy: {
-      accountScope: 'openai-default',
-      onReserved: (attempt) => grant.reserved?.(attempt, 'luna', plan.task),
+      onReserved: (attempt) => grant.reserved?.(attempt, 'luna', task),
       authorize: () => {
         assertOpen(db, grant);
         return true;

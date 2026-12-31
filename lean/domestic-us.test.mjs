@@ -3,11 +3,8 @@ import assert from 'node:assert/strict';
 import {
   requestUS,
   readUS,
-  chooseShops,
-  shopQuestions,
-  groupsFor,
-  monthlyTerms,
-  fbmLeads,
+  shopCandidates,
+  fbmLead,
   termRows,
   termLeads,
   byRequestedAsin,
@@ -15,13 +12,15 @@ import {
 
 const asOf = '2026-12-24';
 const initial = requestUS({ asOf });
+const month = '202611';
+const term = (keyword) => ({ asOf, route: 3, group: 'B', month, seed: { keyword, source: 'original' } });
+
 test('legacy plural rows and modern top-three preserve their origins without positional joins', () => {
-  const month = '202611',
-    first = product(1),
-    second = product(2);
+  const first = product(1), second = product(2);
   const body = {
     date: month,
     dateType: 'MONTH',
+    page: { cursor: 0 },
     items: [
       {
         keywords: 'tray',
@@ -40,10 +39,11 @@ test('legacy plural rows and modern top-three preserve their origins without pos
     rows.map((row) => row.issue),
     [null, 'conflict', 'missing', null]
   );
-  assert.deepEqual(
-    monthlyTerms(body, month).map((row) => row.keyword),
-    ['tray', 'wood']
-  );
+  for (const keyword of ['tray', 'wood']) {
+    const page = readUS(requestUS(term(keyword)), body);
+    assert.deepEqual(page.leads.map((row) => row.keyword), [keyword]);
+    assert.deepEqual(page.issues.map((row) => row.index), [1, 2]);
+  }
   const leads = termLeads(rows, 7);
   assert.deepEqual(
     leads.map((row) => row.conversion?.share),
@@ -111,7 +111,13 @@ test('an unseeded start sends A, rechecks the same representative and separates 
 });
 
 test('B/C/D/F boundaries including day 91, D lower option and strict percent points', () => {
-  const groups = (changes) => groupsFor(product(1, changes), asOf);
+  const lower = requestUS({ asOf, group: 'D', lower: true });
+  const fast = requestUS({ asOf, group: 'F', repeatedAndShort: true });
+  const queries = [initial, ...['B', 'C', 'D'].map((group) => requestUS({ asOf, group })), lower, fast];
+  const groups = (changes) => {
+    const body = page([product(1, changes)]);
+    return queries.filter((query) => readUS(query, body).rows.length).map((query) => query.group);
+  };
   assert.deepEqual(groups({ monthlySales: 501 }), ['B']);
   assert.deepEqual(groups({ price: 79.99, reviewCount: 100, availableDate: null }), ['C']);
   assert.deepEqual(groups({ availableDate: '2026-09-24', monthlySales: 299 }), ['D']);
@@ -119,9 +125,8 @@ test('B/C/D/F boundaries including day 91, D lower option and strict percent poi
   assert.deepEqual(groups({ monthlySales: 300, salesGrowth: 11 }), ['A']);
   assert.deepEqual(groups({ monthlySales: 301, salesGrowth: 10 }), ['A']);
   assert.deepEqual(groups({ monthlySales: 1200, salesGrowth: 10.01 }), ['F']);
-  assert.deepEqual(requestUS({ asOf, group: 'D', lower: true }).params.sales, { min: 60, max: 299 });
+  assert.deepEqual(lower.params.sales, { min: 60, max: 299 });
   assert.throws(() => requestUS({ asOf, group: 'F' }));
-  const fast = requestUS({ asOf, group: 'F', repeatedAndShort: true });
   assert.equal(fast.params.sales.min, 301);
   assert.equal(readUS(fast, page([product(1)], 0, true)).nextCursor, null);
 });
@@ -176,16 +181,12 @@ test('shops share four slots by confirmed identity and existing uses, never recu
     row(8, 'recursive', { route: 2 }),
     row(9, 'old', { availableDate: '2026-06-26' }),
   ];
-  const shops = chooseShops(rows, asOf);
-  assert.equal(chooseShops([rows[0], { ...rows[1], use: 'unknown' }], asOf).length, 0);
-  assert.deepEqual(
-    shops.map((shop) => shop.id),
-    ['first', 'second', 'third', 'fourth']
-  );
-  assert.deepEqual(
-    chooseShops(rows.slice(4), asOf).map((shop) => shop.id),
-    ['third', 'fourth']
-  );
+  const { shops } = shopCandidates(rows, asOf);
+  const ids = (shops) => shops.map((shop) => shop.id);
+  assert.deepEqual(ids(shops), ['first', 'second', 'third', 'fourth']);
+  assert.deepEqual(ids(shopCandidates(rows.slice(4), asOf).shops), ['third', 'fourth']);
+  for (const use of ['unknown', rows[0].use])
+    assert.deepEqual(shopCandidates([rows[0], { ...rows[1], use }], asOf).shops, []);
   assert.equal(shops[0].breakout, false);
   assert.equal(shops[1].breakout, true);
   const shop = shops[0];
@@ -197,13 +198,6 @@ test('shops share four slots by confirmed identity and existing uses, never recu
   assert.throws(() => requestUS({ route: 2, asOf, shop: { name: 'Shared' } }));
   assert.deepEqual(readUS(query, page(rows)).rows, rows.slice(0, 2));
   assert.equal(readUS(query, page([row(8, null)])).status, 'missing');
-  assert.equal(
-    chooseShops(
-      [row(1, 'same', { availableDate: '2026-01-01' }), row(2, 'same', { availableDate: '2026-01-01' })],
-      asOf
-    ).length,
-    0
-  );
 });
 
 test('ask about distinct products only while an unresolved use could change boutique qualification', () => {
@@ -214,34 +208,31 @@ test('ask about distinct products only while an unresolved use could change bout
   const alternate = sheet(2, { use: 'duvet cover' });
   const relisted = sheet(3, { parent: 'BEDDING002', opportunity: 'bedding' });
   const repeats = [known, alternate, relisted, sheet(4, { parent: 'BEDDING002' }), { ...known, use: 'quilt' }];
-  assert.deepEqual(chooseShops(repeats, asOf), []);
-  assert.deepEqual(shopQuestions(repeats, asOf), []);
+  assert.deepEqual(shopCandidates(repeats, asOf), { shops: [], queries: [] });
   const other = sheet(5, { title: 'Pillow', parent: null, use: 'unknown' });
   for (const changes of [{ monthlySales: 0 }, { inScope: undefined }, { route: 2 }, { sellerId: 'other' }])
-    assert.deepEqual(shopQuestions([known, { ...other, ...changes }], asOf), []);
-  const rows = [known, other];
-  assert.deepEqual(shopQuestions(rows, asOf), [{ id: 'linen', name: 'Shared', items: [other] }]);
-  assert.deepEqual(chooseShops(rows, asOf), []);
-  assert.deepEqual(shopQuestions([known, { ...other, use: ' Bed Sheet ' }], asOf), []);
+    assert.deepEqual(shopCandidates([known, { ...other, ...changes }], asOf).queries, []);
+  assert.deepEqual(shopCandidates([known, other], asOf), { shops: [], queries: [other] });
+  assert.deepEqual(shopCandidates([known, { ...other, use: ' Bed Sheet ' }], asOf).queries, []);
   const confirmed = [
     sheet(7, { sellerName: 'SHARED' }), known, { ...other, use: 'pillow' }, sheet(6, { parent: null }),
   ];
-  assert.deepEqual(shopQuestions(confirmed, asOf), []);
-  const [shop] = chooseShops(confirmed, asOf);
+  const { shops: [shop], queries } = shopCandidates(confirmed, asOf);
+  assert.deepEqual(queries, []);
   assert.equal(shop.boutique, true);
   assert.equal(requestUS({ route: 2, asOf, shop }).sellerId, 'linen');
-  assert.deepEqual(shopQuestions([sheet(1), other], asOf)[0].items, [sheet(1), other]);
+  assert.deepEqual(shopCandidates([sheet(1), other], asOf).queries, [sheet(1), other]);
 });
 
 test('day 180 still qualifies through a shared parent, without inferring different uses', () => {
   const older = sellerProduct(1, 'linens', { availableDate: '2026-06-26', parent: 'BEDDING001' });
   const recent = sellerProduct(2, 'linens', { parent: older.parent, use: 'unknown' });
-  const [shop] = chooseShops([older, recent], asOf);
+  const { shops: [shop], queries } = shopCandidates([older, recent], asOf);
   assert.equal(shop.breakout, true);
   assert.equal(shop.boutique, false);
   assert.deepEqual(shop.items, [older]);
   assert.equal(shop.breakoutItem, recent);
-  assert.deepEqual(shopQuestions([older, recent], asOf), []);
+  assert.deepEqual(queries, []);
   assert.equal(requestUS({ asOf, route: 2, shop: JSON.parse(JSON.stringify(shop)) }).sellerId, shop.id);
   assert.throws(() => requestUS({ asOf, route: 2, shop: { ...shop, breakoutItem: null } }), /原始卖家/);
 });
@@ -255,26 +246,28 @@ test('prefer identifiable sellers and replace a failed name lookup within the ex
     ...['Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh'].map((name, i) =>
       sellerProduct(5 + i, name, { sellerName: name })),
   ];
-  const [first, ...others] = chooseShops(possible, asOf, ['one']);
-  assert.deepEqual([first, ...others].map((shop) => shop.id), ['Third', 'Fourth', 'Fifth', 'Sixth']);
-  assert.equal(chooseShops(possible.slice(0, 4), asOf)[0].ambiguous, true);
+  const { shops } = shopCandidates(possible, asOf, ['one']);
+  const [first] = shops;
+  assert.deepEqual(shops.map((shop) => shop.id), ['Third', 'Fourth', 'Fifth', 'Sixth']);
+  assert.equal(shopCandidates(possible.slice(0, 4), asOf).shops[0].ambiguous, true);
   const attempts = [requestUS({ route: 2, asOf, shop: first })];
-  const [namesake] = chooseShops([sellerProduct(11, 'new', { sellerName: ' THIRD ' })], asOf);
+  const [namesake] = shopCandidates([sellerProduct(11, 'new', { sellerName: ' THIRD ' })], asOf).shops;
   assert.throws(() => requestUS({ route: 2, asOf, shop: namesake }, attempts), /同名目录/);
-  const replacement = chooseShops(possible.filter((row) => row.sellerId !== first.id), asOf);
+  const replacement = shopCandidates(possible.filter((row) => row.sellerId !== first.id), asOf).shops;
   assert.equal(replacement.at(-1).id, 'Seventh');
   for (const shop of replacement.slice(0, 3)) attempts.push(requestUS({ route: 2, asOf, shop }, attempts));
   assert.throws(() => requestUS({ route: 2, asOf, shop: replacement.at(-1) }, attempts), /已满/);
 });
 
+const [wanted] = shopCandidates([sellerProduct(1, 'wanted')], asOf).shops;
+const directory = requestUS({ route: 2, asOf, shop: wanted });
+
 test('54 mismatches and 46 missing IDs produce zero attributed rows without discarding real product leads', () => {
-  const [shop] = chooseShops([sellerProduct(1, 'wanted')], asOf);
-  const query = requestUS({ route: 2, asOf, shop });
   const rows = Array.from({ length: 100 }, (_, index) => sellerProduct(index, index < 54 ? 'other' : null));
   rows[97].price = 29;
   rows[98].monthlySales = 0;
   rows[99].monthlySalesScope = 'family';
-  const observed = readUS(query, { ...page(rows), sellerId: shop.id });
+  const observed = readUS(directory, { ...page(rows), sellerId: wanted.id });
   assert.deepEqual(observed.identity, { matched: 0, verified: 0, mismatched: 54, missing: 46 });
   assert.equal(observed.status, 'missing');
   assert.deepEqual(observed.rows, []);
@@ -283,30 +276,28 @@ test('54 mismatches and 46 missing IDs produce zero attributed rows without disc
 });
 
 test('only unopposed same-day evidence for the same US child can fill a missing seller ID', () => {
-  const [shop] = chooseShops([sellerProduct(1, 'wanted')], asOf);
-  const query = requestUS({ route: 2, asOf, shop });
   const rows = Array.from({ length: 7 }, (_, i) => sellerProduct(i, null));
-  rows[0].sellerId = shop.id;
+  rows[0].sellerId = wanted.id;
   rows[1].sellerId = 'other';
   rows[3].sellerName = 'Other';
   const proof = (i, overrides) => ({
-    asin: rows[i].asin, sellerId: shop.id, sellerName: shop.name, ref: { day: asOf, hash: 'checked' }, ...overrides,
+    asin: rows[i].asin, sellerId: wanted.id, sellerName: wanted.name, ref: { day: asOf, hash: 'checked' }, ...overrides,
   });
   const evidence = [
     proof(1), proof(2), proof(3), proof(4, { ref: { day: '2026-12-23', hash: 'old' } }),
     proof(5), proof(5, { sellerId: 'other' }), proof(6, { marketplace: 'CA' }),
   ];
-  const observed = readUS(query, page(rows), evidence);
+  const observed = readUS(directory, page(rows), evidence);
   assert.deepEqual(observed.rows, [rows[0], rows[2]]);
   assert.deepEqual(observed.independent, [rows[1], ...rows.slice(3)]);
   assert.deepEqual(observed.identity, { matched: 1, verified: 1, mismatched: 1, missing: 4 });
   assert.equal(rows[2].sellerId, null);
   const namesake = { ...rows[0], sellerName: 'Other' };
-  const changed = readUS(query, page([namesake]), evidence);
+  const changed = readUS(directory, page([namesake]), evidence);
   assert.deepEqual(changed.rows, []);
   assert.deepEqual(changed.independent, [namesake]);
   for (const sellerId of ['elsewhere', 123]) {
-    const conflict = readUS(query, page([rows[2], { ...rows[2], sellerId }]), evidence);
+    const conflict = readUS(directory, page([rows[2], { ...rows[2], sellerId }]), evidence);
     assert.deepEqual(conflict.rows, []);
     assert.equal(conflict.identity.verified, 0);
   }
@@ -323,13 +314,12 @@ test('supply gap uses stars without age or review filters, and only an explicit 
   assert.throws(() => requestUS({ asOf, route: 3, group: 'C' }));
   const fbm = requestUS({ asOf, route: 3, group: 'C', requested: true });
   const existing = product(4, { fulfillment: 'FBM', monthlySales: 1100 });
-  assert.deepEqual(fbmLeads([...rows, existing]), [existing]);
+  assert.deepEqual([...rows, existing].filter(fbmLead), [existing]);
   assert.equal(readUS(fbm, page([existing])).rows.length, 0);
   assert.equal(readUS(fbm, page([product(5, { fulfillment: 'FBM' })])).rows.length, 1);
 });
 
 test('B uses two observed terms at most, keeps a real zero and does not count click share as conversion share', () => {
-  const month = '202611';
   const monthly = {
     items: [
       { keyword: 'one', purchases: 1000, cvsShareRate: 0.1 },
@@ -340,21 +330,16 @@ test('B uses two observed terms at most, keeps a real zero and does not count cl
     date: month,
     page: { cursor: 0 },
   };
-  assert.deepEqual(
-    monthlyTerms(monthly, month).map((row) => row.preferred),
-    [true, null, false]
-  );
-  assert.throws(() => monthlyTerms(monthly, '202610'));
-  const request = (keyword) => ({ asOf, route: 3, group: 'B', month, seed: { keyword, source: 'original' } });
-  const first = requestUS(request('one'));
-  const second = requestUS(request('two'), [first]);
-  assert.equal(readUS(first, monthly).leads.length, 1);
-  assert.throws(() =>
-    requestUS({ ...request('two'), action: 'products', monthly: { ...monthly, items: [] } }, [first, second])
-  );
-  assert.throws(() => requestUS(request('another'), [first, second]));
-  const products = requestUS({ ...request('one'), action: 'products', monthly }, [first, second]);
+  const first = requestUS(term('one'));
+  const second = requestUS(term('two'), [first]);
+  const preferred = (request) => readUS(request, monthly).leads.map((row) => row.preferred);
+  assert.deepEqual([first, second, requestUS(term('another'))].map(preferred), [[true], [null], [false]]);
+  assert.throws(() => readUS(first, { ...monthly, date: '202610' }));
+  const seen = [first, second];
+  assert.throws(() => requestUS({ ...term('two'), action: 'products', monthly: { ...monthly, items: [] } }, seen));
+  assert.throws(() => requestUS(term('another'), seen));
+  const products = requestUS({ ...term('one'), action: 'products', monthly }, seen);
   assert.equal(products.preferred, true);
   assert.equal(products.params.keyword, 'one');
-  assert.throws(() => requestUS(request('ONE'), [first, second]));
+  assert.throws(() => requestUS(term('ONE'), seen));
 });

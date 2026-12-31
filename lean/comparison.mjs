@@ -1,11 +1,12 @@
 import { digest, evidencePages, ordinaryPage, readStatus } from './receipts.mjs';
 import { priceFromOriginals, purchaseEvidence, sifPurchase } from './prices.mjs';
 import { familyRow } from './domestic-us.mjs';
+import { wordKey } from './research-evidence.mjs';
 import { nonemptyStr } from '../src/utils/objects.mjs';
 
 export function marketPages(ledger, ids, day) {
   const pages = ids.map((id) => ordinaryPage(ledger, id));
-  const words = new Set(pages.map((p) => p.keyword.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')));
+  const words = new Set(pages.map(p => wordKey(p.keyword)));
   if (words.size !== ids.length || !pages.every((p) => p.ref.day === (day ?? pages[0].ref.day)))
     throw Error('产品词重复或观察日不同');
   return pages;
@@ -31,9 +32,10 @@ export function unattachedPages(ledger, state) {
     .filter((r) => ['completed', 'requested', 'held'].includes(r.status));
 }
 
-// A new comparable can end the all-new exception even for an already paid quote.
-export function needsAllNewCheck(ledger, state) {
-  return state.prices?.temporary && unattachedPages(ledger, state).length > 0;
+// Before the first peer history, a narrowly material purchase gap can
+// still change the draw. A documented lack of provider support ends it.
+export function purchaseGaps(state) {
+  return state.sifUnavailable ? [] : state.prices?.sifCandidates ?? [];
 }
 
 export function attachPages(ledger, state, answer = {}) {
@@ -63,10 +65,12 @@ export function choose(row, choice) {
 
 // Use one observation for each fact. Never pair a bucket with a sibling's
 // date, or a monthly number with a representative flag from a different row.
-function mergeChild(rows, day, supporting = []) {
-  const parents = new Set(rows.map((r) => r.parent).filter(nonemptyStr));
+function mergeChild(rows, day, supporting) {
   const current = rows[0];
   const common = { ...current, clearance: rows.some((r) => r.clearance === true) };
+  // A sole observation already binds its own price, date and demand source.
+  if (rows.length === 1 && !supporting.length && nonemptyStr(current.parent)) return common;
+  const parents = new Set(rows.map((r) => r.parent).filter(nonemptyStr));
   if (parents.size > 1) return { ...common, parent: null, conflict: 'parent' };
   const variants = rows.filter((r) => r.sku != null);
   if (new Set(variants.map((r) => digest(r.sku))).size > 1) return { ...common, conflict: 'sku' };
@@ -91,27 +95,26 @@ export function comparisonRows(ledger, state) {
   const market = new Map();
   function add(row, { ref, observedAt }, path) {
     if (!nonemptyStr(row.asin)) throw Error('普通页商品缺少子体身份');
-    if (!market.has(row.asin)) market.set(row.asin, []);
-    market.get(row.asin).push({ ...row, origin: { id: ref.id, path }, observedAt });
+    if (!market.has(row.asin)) market.set(row.asin, { rows: [], supporting: [] });
+    market.get(row.asin).rows.push({ ...row, origin: { id: ref.id, path }, observedAt });
   }
   for (const page of pages) page.rows.forEach((row, index) => add(row, page, 'items[' + index + ']'));
   for (const page of discoveries) add(page.row, page, page.path);
   // Discovery can fill demand for a child the ordinary search already
   // contains. It cannot add a peer or replace its observed price.
-  const supporting = new Map();
   for (const { rows, ref, observedAt, dataMode } of discoveries) {
     if (dataMode !== 'NEAR_30_DAYS') continue;
     rows.forEach((row, index) => {
-      if (row.asin === state.asin || !row.parent || familyRow(row) || !market.has(row.asin)) return;
-      if (!market.get(row.asin).every((p) => p.parent === row.parent &&
+      const child = market.get(row.asin);
+      if (!child || row.asin === state.asin || !row.parent || familyRow(row)) return;
+      if (!child.rows.every((p) => p.parent === row.parent &&
           (p.sku != null && row.sku != null ? digest(p.sku) === digest(row.sku) : p.title === row.title))) return;
-      if (!supporting.has(row.asin)) supporting.set(row.asin, []);
-      supporting.get(row.asin).push({ ...row, origin: { id: ref.id, path: 'items[' + index + ']' }, observedAt });
+      child.supporting.push({ ...row, origin: { id: ref.id, path: 'items[' + index + ']' }, observedAt });
     });
   }
-  for (const [asin, observations] of market) {
-    observations.sort((a, b) => (Date.parse(b.observedAt) || 0) - (Date.parse(a.observedAt) || 0) || b.origin.id - a.origin.id);
-    market.set(asin, mergeChild(observations, state.asOf, supporting.get(asin)));
+  for (const [asin, { rows, supporting }] of market) {
+    rows.sort((a, b) => (Date.parse(b.observedAt) || 0) - (Date.parse(a.observedAt) || 0) || b.origin.id - a.origin.id);
+    market.set(asin, mergeChild(rows, state.asOf, supporting));
   }
   // A parent rollup may appear as a priced row alongside the actual colours.
   // Keep it traceable without presenting it as a purchasable child.
@@ -163,12 +166,13 @@ export function comparisonTask(ledger, state, full = false) {
 // children so a later supplemental page can never inherit an unseen decision.
 export function resolveComparisons(market, target, choices) {
   if (!Array.isArray(choices)) throw Error('须判断普通页全部子体');
-  const groups = families(market, target);
+  let groups;
   return choices.map(({ parents, except, asin, asins, tier, reason, clearance, text }) => {
     if ([asin, asins, parents].filter((v) => v != null).length !== 1 || (except && !parents))
       throw Error('按父体或子体明确指定一组判断');
     let ids = asins ?? [asin];
     if (parents != null) {
+      groups ??= families(market, target);
       if (!Array.isArray(parents) || !parents.length || !parents.every((p) => nonemptyStr(p) && groups.has(p)) ||
           new Set(parents).size !== parents.length) throw Error('普通页父体无效或重复');
       ids = parents.flatMap((p) => groups.get(p).map((r) => r.asin));
@@ -201,7 +205,7 @@ function judgements(choices) {
 export function reprice(ledger, state, comparison, records, clearance, rows = comparisonRows(ledger, state)) {
   const { market, all } = rows;
   const choices = judgements(comparison);
-  const earlier = state.comparison ? judgements(state.comparison) : new Map();
+  const earlier = state.comparison && state.comparison !== comparison ? judgements(state.comparison) : null;
   let draw = state.prices?.peers.map((p) => p.asin) ?? state.priorDraw;
   const peers = [];
   for (const [asin, row] of market) {
@@ -209,7 +213,7 @@ export function reprice(ledger, state, comparison, records, clearance, rows = co
     const decision = choices.get(asin);
     if (!decision) throw Error('普通页尚有未判断的子体 ' + asin);
     if (decision.text) choose(row, decision);
-    const prior = earlier.get(asin);
+    const prior = earlier?.get(asin);
     if (prior && (prior.tier !== decision.tier || !!prior.clearance !== !!decision.clearance)) {
       if (state.prices) throw Error('先说明实质对象纠错依据，不能按结果重选');
       draw = undefined;
@@ -233,9 +237,14 @@ export function reprice(ledger, state, comparison, records, clearance, rows = co
     if (status === 'not_sent') sif.status = status;
     const matched = peers.find((r) => r.asin === child);
     if (matched) matched.sifDemand = sif.demand;
+    // A settled purchase read can change the child before the first
+    // history. Rebuild the same choice on re-entry until it is saved.
+    if (state.prices && !state.prices.sif) draw = undefined;
   }
-  const prices = priceFromOriginals(ledger, target, peers, state.asOf, records, state.reads,
-    { draw, peerRecords: state.peerRecords });
-  if (sif) Object.assign(prices, { sif, sifCandidates: [] });
+  const prices = priceFromOriginals(ledger, target, peers, state.asOf, records, state.reads, {
+    draw, fixed: state.step === 'sourcing' || !!state.priorDraw, peerRecords: state.peerRecords,
+    purchaseResolved: !!sif || state.sifUnavailable,
+  });
+  if (sif) prices.sif = sif;
   return prices;
 }

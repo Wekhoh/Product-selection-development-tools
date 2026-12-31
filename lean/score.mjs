@@ -19,9 +19,11 @@ deepFreeze(profile);
 const definition = (id) => profile.items[id - 1];
 const zero = rational(0);
 const sum = (values) => values.reduce(add, zero);
+const mean = (values) => divide(sum(values), rational(values.length));
 const ratio = (value) => Number.isFinite(value) && value >= 0 && value <= 1;
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const us = (row) => !row.marketplace || row.marketplace === 'US';
+const sifChild = (row, asin) => row.asin === asin && us(row) && row.listing_search === false;
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const fraction = (value) => value.n + '/' + value.d;
 
@@ -67,8 +69,7 @@ function bidEvidence({ bids = [], remainingRepresentative }) {
       missing.push(row.keyword);
       continue;
     }
-    const price = divide(sum(offers.map(rational)), rational(offers.length));
-    priced.push({ ...row, price });
+    priced.push({ ...row, price: mean(offers.map(rational)) });
   }
   if (!priced.length || (missing.length && remainingRepresentative !== true)) return { missing };
   if (priced.length === 1) return { missing, price: priced[0].price, method: 'single' };
@@ -81,10 +82,8 @@ function bidEvidence({ bids = [], remainingRepresentative }) {
     return { missing };
   const volume = sum(volumes.map((row) => rational(row.searchVolume)));
   if (volume.n === 0n) return { missing };
-  if (volumes.length !== priced.length) {
-    const price = divide(sum(priced.map((row) => row.price)), rational(priced.length));
-    return { missing, price, method: 'equal' };
-  }
+  if (volumes.length !== priced.length)
+    return { missing, price: mean(priced.map((row) => row.price)), method: 'equal' };
   const weighted = priced.map((row) => multiply(row.price, rational(row.searchVolume)));
   return { missing, price: divide(sum(weighted), volume), method: 'monthly' };
 }
@@ -120,9 +119,7 @@ export function trafficSource({ asin, traffic }) {
   if (positive) return 'sellerSprite';
   const fallback = traffic?.sif;
   if (
-    fallback?.asin === asin &&
-    us(fallback) &&
-    fallback.listing_search === false &&
+    fallback && sifChild(fallback, asin) &&
     fallback.time_type === 'lately' &&
     Number(fallback.time_value) === limits.monthly_sales_days_basis &&
     fallback.top_keywords?.some((row) => ratio(row.traffic_share) && row.traffic_share > 0)
@@ -197,25 +194,14 @@ function medianReference(baseline, family) {
   const units = baseline.filter((row) => row.family !== family).map((row) => row.monthlySales);
   if (!units.length) return null;
   const mid = Math.floor(units.length / 2);
-  const median =
-    units.length % 2 ? rational(units[mid]) : divide(add(rational(units[mid - 1]), rational(units[mid])), rational(2));
+  const median = units.length % 2 ? rational(units[mid]) : mean([units[mid - 1], units[mid]].map(rational));
   return ratMax(median, rational(limits.q31_min_effective_all_age_median_units));
 }
 
 function exposureShare(exposure, asin) {
-  const values = new Set(
-    exposure
-      .filter(
-        (row) =>
-          row.asin === asin &&
-          row.listing_search === false &&
-          row.window_type === 'latelyday' &&
-          Number(row.window_value) === limits.monthly_sales_days_basis &&
-          us(row)
-      )
-      .map((row) => row.overview?.nf?.ratio)
-      .filter(ratio)
-  );
+  const matching = exposure.filter((row) => sifChild(row, asin) && row.window_type === 'latelyday' &&
+    Number(row.window_value) === limits.monthly_sales_days_basis);
+  const values = new Set(matching.map((row) => row.overview?.nf?.ratio).filter(ratio));
   return values.size === 1 ? [...values][0] : null;
 }
 
@@ -223,12 +209,13 @@ function exposureShare(exposure, asin) {
 // attachment is not a later observation. Never borrow the missing rating
 // count from another row, or let a supplement change the ordinary median.
 function observation(rows) {
-  if (!rows.length) return;
-  const complete = rows.filter((r) => count(r.reviewCount) && validIsoDate(r.availableDate));
+  if (rows.length < 2) return rows[0];
+  const complete = rows.filter((r) => count(r.reviewCount) && r.availableDate);
   const pool = complete.length ? complete : rows;
-  const time = (r) => validEvidenceDate(r.observedAt) && r.observedAt.includes('T') ? Date.parse(r.observedAt) : null;
-  const newest = pool.every((r) => time(r) != null) ? Math.max(...pool.map(time)) : null;
-  const latest = newest == null ? pool : pool.filter((r) => time(r) === newest);
+  const times = pool.map(({ observedAt }) =>
+    validEvidenceDate(observedAt) && observedAt.includes('T') ? Date.parse(observedAt) : null);
+  const newest = times.includes(null) ? null : Math.max(...times);
+  const latest = newest == null ? pool : pool.filter((_, i) => times[i] === newest);
   const [row] = latest;
   if (latest.some((r) => r.monthlySales !== row.monthlySales || r.reviewCount !== row.reviewCount)) return;
   return row;
@@ -242,22 +229,24 @@ export function launches({ market, exposure = [] }, put = () => {}) {
     baseline = [],
     pending = [],
     qualified = [];
-  const clean = (list) => list.filter((row) => nonemptyStr(row.asin) && us(row))
-    .map((row) => ({ ...row, availableDate: evidenceDay(row.availableDate) }));
-  const ordinary = new Set(clean(market.ordinary));
-  const rows = [...ordinary, ...clean(market.supplement ?? [])];
+  const clean = (list, ordinary) => list.filter((row) => nonemptyStr(row.asin) && us(row))
+    .map((row) => ({ ...row, ordinary, availableDate: evidenceDay(row.availableDate) }));
+  const rows = [...clean(market.ordinary, true), ...clean(market.supplement ?? [], false)];
   // Resolve date conflicts per child before looking for an independently old sibling.
   const disputed = new Set(), conflicts = new Set();
   for (const [asin, observations] of Map.groupBy(rows, (row) => row.asin)) {
     if (new Set(observations.map((row) => row.parent || row.asin)).size > 1 ||
         new Set(observations.map((row) => row.monthlySalesScope).filter(Boolean)).size > 1) conflicts.add(asin);
-    const dates = new Set(observations.map((row) => row.availableDate).filter(validIsoDate));
+    const dates = new Set(observations.map((row) => row.availableDate).filter(Boolean));
     if (dates.size > 1 || observations.some((row) => row.dateConflict)) disputed.add(asin);
   }
+  const uncertain = (row) => conflicts.has(row.asin) || disputed.has(row.asin);
+  const rank = (a, b) => b.monthlySales - a.monthlySales || compare(a.asin, b.asin);
   const groups = Map.groupBy(rows, (row) => row.parent || row.asin);
   for (const [family, siblings] of groups) {
     const relevant = siblings.filter((row) => row.sameType === true);
     if (!relevant.length) continue;
+    for (const row of siblings) row.days = calendarDaysBetweenIso(row.availableDate, market.asOf);
     const eligibleRows = relevant.filter(
       (row) =>
         count(row.monthlySales) && (row.bestSellingVariant !== false || row.asin === family || row.standalone === true)
@@ -265,23 +254,19 @@ export function launches({ market, exposure = [] }, put = () => {}) {
     const representatives = [], originals = [];
     for (const [asin, observations] of Map.groupBy(eligibleRows, (r) => r.asin)) {
       if (conflicts.has(asin)) continue;
-      const base = observation(observations.filter((r) => ordinary.has(r)));
+      const fromOrdinary = observations.filter((r) => r.ordinary);
+      const base = observation(fromOrdinary);
       if (base) originals.push(base);
-      const row = observation(observations);
+      const row = fromOrdinary.length === observations.length ? base : observation(observations);
       if (row) representatives.push(row);
       else disputed.add(asin);
     }
-    const rank = (a, b) => b.monthlySales - a.monthlySales || compare(a.asin, b.asin);
     const base = originals.sort(rank)[0];
     if (base) baseline.push({ family, monthlySales: base.monthlySales });
-    const age = (row) => calendarDaysBetweenIso(row.availableDate, market.asOf);
-    const old = (row) => !conflicts.has(row.asin) && !disputed.has(row.asin) && age(row) > limits.newcomer_max_age_days;
+    const old = (row) => !uncertain(row) && row.days > limits.newcomer_max_age_days;
     if (siblings.some((row) => row.inherited === true || old(row))) continue;
-    const measured = representatives.sort(rank).find((row) => age(row) != null && age(row) >= 0);
-    if (
-      !measured || !count(measured.reviewCount) ||
-      siblings.some((row) => conflicts.has(row.asin) || disputed.has(row.asin) || age(row) < 0)
-    ) {
+    const measured = representatives.sort(rank).find((row) => row.days != null && row.days >= 0);
+    if (!measured || !count(measured.reviewCount) || siblings.some((row) => uncertain(row) || row.days < 0)) {
       pending.push(family);
       continue;
     }
@@ -289,7 +274,7 @@ export function launches({ market, exposure = [] }, put = () => {}) {
       family,
       asin: measured.asin,
       availableDate: measured.availableDate,
-      days: age(measured),
+      days: measured.days,
       sales: measured.monthlySales,
       ratings: measured.reviewCount,
       ...(measured.origin && { origin: measured.origin, observedAt: measured.observedAt }),
@@ -311,17 +296,13 @@ export function launches({ market, exposure = [] }, put = () => {}) {
   const examples = definition(12).examples;
   const selected = qualified.slice(0, examples);
   const supplement = [];
+  let reference;
   for (const page of market.pages ?? []) {
     if (page.hasMore !== true || page.supplemented) continue;
-    const reference = medianReference(baseline);
-    if (
-      selected.length === examples &&
-      reference &&
-      count(page.tailUnits) &&
-      ratCmp(launchPoints(page.tailUnits, 0, reference), selected.at(-1).score) <= 0
-    )
-      continue;
-    supplement.push(page.keyword);
+    if (selected.length === examples) reference ??= medianReference(baseline);
+    if (!reference || !count(page.tailUnits) ||
+        ratCmp(launchPoints(page.tailUnits, 0, reference), selected.at(-1).score) > 0)
+      supplement.push(page.keyword);
   }
   const details = { pending, supplement, selected: [] };
   if (!market.complete || supplement.length || !baseline.length || (!selected.length && pending.length)) return details;

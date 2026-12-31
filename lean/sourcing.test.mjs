@@ -4,42 +4,43 @@ import { cpSync, mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync }
 import { DatabaseSync, backup } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { markSchemaCurrent, SELECTION_SCHEMA } from '../src/sqlite-connection.mjs';
-import { copyRuntime, isolatedHost } from './ledger.fixture.mjs';
+import { copyRuntime, isolatedHost, memoryLedger, receiptImage, saveReceipt } from './ledger.fixture.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
-import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { quote, sourcing } from './sourcing.mjs';
+import { sha256Hex } from '../src/utils/objects.mjs';
+import { quote, saveCheckout, sourcing } from './sourcing.mjs';
 import { profitability, research, investigate } from './assessment.mjs';
-import { SelectionStore } from '../src/store.mjs';
-import { OpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
-import { current, progress, get, submit } from './progress.mjs';
+import { current, progress, get } from './progress.mjs';
 import { priceHistory, scenarios as priceScenarios } from './prices.mjs';
 import { openBatch, batchStatus, summarize, displayReport, reviewTask } from './batch.mjs';
 import { requestUS } from './domestic-us.mjs';
 import { digest } from './receipts.mjs';
-import { packet, audit, reviewRead, verified } from './review.mjs';
+import { packet, audit, reviewRead, verified, documentNotes } from './review.mjs';
 import { eligible, ranked } from './delivery.mjs';
 import { library } from './workbench/server.mjs';
 
 const temp = resolve(import.meta.dirname, '../.local/tmp');
 mkdirSync(temp, { recursive: true });
 const spec = { asin: 'TEST000001', version: 1, components: [{ id: 'kit', perSet: 1 }] };
-const specHash = (value) => sha256Hex(canonicalJson(value));
 const observation = { start: '2026-12-24T11:00:00Z', end: '2026-12-24T12:00:00Z' };
+const day = observation.start.slice(0, 10);
+
+function historySeries(asin, price, coupon) {
+  const ts = [89, 1, 0].map(d => Date.parse(day) / 1000 - d * 86400);
+  const series = { buybox: ts.map(() => price) };
+  if (coupon !== undefined) series.couponHistory = ts.map(() => coupon);
+  return { asin, ts, series };
+}
+
+const controls = selection => selection.lines.map(({ id, sku, qty }) => ({ id, sku, qty }));
 
 function checkout(root, factory = 'shop-a', offer = factory === 'shop-a' ? '001' : factory + '-link') {
   const save = (file, bytes) => {
     writeFileSync(resolve(root, file), bytes);
     return { file, sha256: sha256Hex(bytes) };
   };
-  const screen = save(
-    'receipt.png',
-    Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
-      'base64'
-    )
-  );
+  const screen = receiptImage(root);
   const photo = save(
     'original.png',
     Buffer.from(
@@ -96,10 +97,15 @@ function checkout(root, factory = 'shop-a', offer = factory === 'shop-a' ? '001'
     freightCny: 12,
   };
   function read(current = spec) {
-    const receipt = save(offer + '.json', JSON.stringify({ specHash: specHash(current), ...record }));
+    const receipt = save(offer + '.json', JSON.stringify({ specHash: digest(current), ...record }));
     return quote({ root, receipt, selection, spec: current, window: observation });
   }
-  return { record, selection, read };
+  function regularOrder(regularGoodsCny, regularBasis) {
+    Object.assign(record, { firstOrder: false, regularGoodsCny, regularBasis });
+    delete record.firstDiscountCny;
+    delete record.paidGoodsCny;
+  }
+  return { record, selection, read, regularOrder };
 }
 
 test('one factory SKU includes the documented kit once, with no fictitious accessory charge', () => {
@@ -116,35 +122,33 @@ test('one factory SKU includes the documented kit once, with no fictitious acces
 });
 
 test('synthetic discovery to isolated export, with two distinct review phases and no production credit', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(observation.start) });
   using folder = mkdtempDisposableSync(resolve(temp, 'kit-'));
   using db = progress(':memory:');
-  const store = new SelectionStore(':memory:');
-  const budget = new OpenAiBudgetLedger(store, { testMode: true });
-  const ledger = store.db;
+  using ledger = memoryLedger();
   const previous = process.env.CODEX_THREAD_ID;
   t.after(() => {
-    budget.close();
-    store.close();
     if (previous) process.env.CODEX_THREAD_ID = previous;
     else delete process.env.CODEX_THREAD_ID;
   });
   process.env.CODEX_THREAD_ID = 'synthetic-author';
-  const day = '2026-12-24',
-    { asin } = spec;
-  const save = (tool, params, body, provider = 'sellersprite') => {
-    const { attempt_id } = store.reserveRequestAttempt({
-      tool_name: tool,
-      provider,
-      account_scope: 'selection',
-      observation_cutoff_date: day,
-      params: { marketplace: 'US', ...params },
+  const observedAt = new Date().toISOString();
+  const { asin } = spec;
+  const save = (tool, params, body, provider = 'sellersprite') =>
+    saveReceipt(ledger, day, tool, { marketplace: 'US', ...params }, body, {
+      provider, tool_version: 'v1', created_at: observedAt, updated_at: observedAt, finished_at: observedAt,
     });
-    store.markAttemptInFlight(attempt_id);
-    store.completeAttempt(attempt_id, { payload: body });
-    return ledger.prepare('SELECT rowid id FROM api_request_ledger WHERE attempt_id=?').get(attempt_id).id;
-  };
   const sp = (endpoint, params, body) =>
     save('sp_api_read_only', { endpoint, parameters: { asin, ...params } }, body, 'sp_api');
+  const discovery = (query, items) => save('asin_list', requestUS({ asOf: day, ...query }).params, {
+    items, dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: false },
+  });
+  const market = (keyword, items, hasMore = false) => save('asin_list', {
+    keyword, desc: true, orderfield: 'total_units', page: { size: 100, cursor: '0' },
+  }, { items, page: { cursor: 0, hasMore } });
+  const historyFor = (asin, price) => save('keepa_trend', { asin }, historySeries(asin, price));
+  const clearListing = asin => sp('listingsRestrictions_getListingsRestrictions',
+    { asin, conditionType: 'new_new' }, { asin, restrictions: [] });
   const title = 'Square tray with handle';
   const listing = {
     asin,
@@ -159,46 +163,22 @@ test('synthetic discovery to isolated export, with two distinct review phases an
     reviewCount: 10,
   };
   const peer = { ...listing, asin: 'TEST000003', parent: 'TEST000003', fulfillment: 'FBA' };
-  save('asin_list', requestUS({ asOf: day, group: 'D' }).params, {
-    items: [listing, peer],
-    dataMode: 'NEAR_30_DAYS',
-    page: { cursor: 0, hasMore: false },
-  });
-  const page = save(
-    'asin_list',
-    { keyword: 'tray', desc: true, orderfield: 'total_units', page: { size: 100, cursor: '0' } },
-    { items: [listing, { ...listing, asin: 'TEST000002', title: 'Unselected round tray' }, peer],
-      page: { cursor: 0, hasMore: true } }
-  );
-  const trend = save(
-    'keepa_trend',
-    { asin },
-    { asin, ts: [89, 1, 0].map((d) => Date.parse(day) / 1000 - d * 86400), series: { buybox: [50, 50, 50] } }
-  );
-  const leaf = save(
-    'category_demand_report',
-    { days: 365, categoryId: '12:34:56' },
-    { dataStatus: 'NO_DATA', days: null }
-  );
-  const department = save(
-    'category_demand_report',
-    { days: 365, categoryId: '12:34' },
-    { days: 365, nodePath: '12:34', ratioComparison: { avgReturnRatio: 10 } }
-  );
+  discovery({ group: 'D' }, [listing, peer]);
+  const page = market('tray', [listing, { ...listing, asin: 'TEST000002', title: 'Unselected round tray' }, peer], true);
+  const trend = historyFor(asin, 50);
+  const demand = (categoryId, body) => save('category_demand_report', { days: 365, categoryId }, body);
+  const leaf = demand('12:34:56', { dataStatus: 'NO_DATA', days: null });
+  const department = demand('12:34', { days: 365, nodePath: '12:34', ratioComparison: { avgReturnRatio: 10 } });
   const returns = [leaf, department];
   const cm = (value) => ({ unit: 'centimeters', value });
-  const catalog = sp(
-    'catalogItems_getCatalogItem',
-    {},
-    {
-      asin,
-      attributes: {
-        bullet_point: [{ value: 'square fitted rim' }],
-        item_package_dimensions: [{ length: cm(22), width: cm(14), height: cm(5) }],
-        item_package_weight: [{ unit: 'kilograms', value: 0.35 }],
-      },
-    }
-  );
+  const parcelFor = (asin, length, width, kg, extra) => sp('catalogItems_getCatalogItem', { asin }, {
+    asin, attributes: {
+      ...extra,
+      item_package_dimensions: [{ length: cm(length), width: cm(width), height: cm(5) }],
+      item_package_weight: [{ unit: 'kilograms', value: kg }],
+    },
+  });
+  const catalog = parcelFor(asin, 22, 14, 0.35, { bullet_point: [{ value: 'square fitted rim' }] });
   const usd = (Amount) => ({ CurrencyCode: 'USD', Amount });
   const feeFor = (saleUsd) => {
     const estimate = {
@@ -224,11 +204,8 @@ test('synthetic discovery to isolated export, with two distinct review phases an
     );
   };
   const fees = feeFor(50);
-  const restrictions = sp(
-    'listingsRestrictions_getListingsRestrictions',
-    { conditionType: 'new_new' },
-    { asin, restrictions: [] }
-  );
+  const upperFee = feeFor(60);
+  const restrictions = clearListing(asin);
   const id = 'fixture';
   openBatch(db, { id, asOf: day, target: 5, slots: 2, started: 1, deadline: 100 });
   let clock = 10;
@@ -237,11 +214,7 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   const act = (op, fields = {}, at) => (plan = read({ op, question: plan.question, ...fields }, at));
   act('observe', { route: 1, group: 'D' });
   act('compare', { display: plan.display, shown: plan.choices.map((item) => item.row.asin), selected: [asin], reason: 'one tray' });
-  save('asin_list', requestUS({ asOf: day, route: 3 }).params, {
-    items: [{ ...listing, rating: 3.9 }],
-    dataMode: 'NEAR_30_DAYS',
-    page: { cursor: 0, hasMore: false },
-  });
+  discovery({ route: 3 }, [{ ...listing, rating: 3.9 }]);
   act('observe', { route: 3 });
   act('identify', { asin, pages: [page] });
   let card = get(db, plan.tasks[0].id);
@@ -252,6 +225,8 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   answer({ text: title, description: title, buyerNeed: 'carry drinks', core: 'square tray with handle',
     components: spec.components, reason: 'one tray' });
   const pricing = {
+    singleTerm: 'no alternate title or use in the original',
+    terms: { catalog },
     comparables: [{ asin: peer.asin, tier: 'direct', text: 'Square', reason: 'same kit' },
       { asin: 'TEST000002', tier: 'excluded', text: 'round tray', reason: 'round tray is smaller' }],
     packaging: [],
@@ -268,8 +243,11 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   card = get(db, card.id);
   assert.equal(plan.decisions, undefined);
   assert.deepEqual(card.offerPages[0].rows.map(({ position, sent }) => [position, sent]), [[1, false], [59, false]]);
+  const prepare = (offers, positions) => act('prepareOffers', {
+    asin, reason: 'distinguish bundled parts', cardQuestion: current(card).question, offers, positions,
+  });
   for (const page of [offers, offers.toReversed()]) {
-    act('prepareOffers', { asin, reason: 'distinguish bundled parts', cardQuestion: current(card).question, offers: page });
+    prepare(page);
     card = get(db, card.id);
     assert.equal(Object.keys(read().decisions).length, 1);
   }
@@ -278,7 +256,7 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   ledger.prepare('INSERT INTO openai_request_ledger(status, logical_request_id) VALUES (?,?)')
     .run('pending_recovery', reserved.key);
   assert.equal(read().assistance[0].status, 'pending_recovery');
-  assert.throws(() => act('prepareOffers', { asin, reason: 'distinguish bundled parts', cardQuestion: current(card).question, offers, positions: [59] }), /重组/);
+  assert.throws(() => prepare(offers, [59]), /重组/);
   assert.equal(read(null, 100).action, 'settle');
   ledger.prepare("UPDATE openai_request_ledger SET status='failed_known' WHERE logical_request_id=?").run(reserved.key);
   // The optional tool was unavailable when this fixture entered sourcing.
@@ -298,24 +276,17 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   assert.equal((cap.bounds[0].margin * 100).toFixed(2), '29.26');
   assert.deepEqual([cap.outcome, cap.scenarios, cap.supply], ['below_margin_bound', [], null]);
   assert.equal(beforeQuote(complete, { ...bulky, fees: null }).step, 'sourcing');
-  assert.equal(beforeQuote({ ...complete, pendingComparison: true }).step, 'sourcing');
   assert.equal(beforeQuote({ ...complete, prices: { ...card.prices, options: [...card.prices.options, { saleUsd: 60 }] } },
-    { ...bulky, fees: [fees, feeFor(60)] }).step, 'sourcing');
+    { ...bulky, fees: [fees, upperFee] }).step, 'sourcing');
   db.prepare("UPDATE cases SET state=json_set(state,'$.unavailablePrices',json_array(?)) WHERE id=?").run(
     peer.asin,
     card.id
   );
   const checkoutPage = checkout(folder.path);
   const [search] = card.offerPages;
-  assert.throws(() => act('take', { asin, binding: {
-    loggedIn: true, tabId: 't1', targetId: 'synthetic', offer: checkoutPage.record.offer,
-  } }), /重复货号/);
-  act('take', {
-    asin,
-    page: search.key,
-    position: 59,
-    binding: { loggedIn: true, tabId: 't1', targetId: 'synthetic', offer: checkoutPage.record.offer },
-  });
+  const binding = { loggedIn: true, tabId: 't1', targetId: 'synthetic', offer: checkoutPage.record.offer };
+  assert.throws(() => act('take', { asin, binding }), /重复货号/);
+  act('take', { asin, binding, page: search.key, position: 59 });
   assert.deepEqual(plan.tasks[0].offerPages.map((p) => [p.sent, p.inspected]), [[0, 1], [0, 0]]);
   checkoutPage.record.ui.binding = plan.browser.binding;
   checkoutPage.record.aliases = ['shared-fixture-id'];
@@ -343,12 +314,16 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   answer(pricing);
   answer({ priceGaps });
   assert.equal(card.supply.selected.regularGoodsCny, 13800);
-  await t.test('status can preview the required supplement without requesting it or changing the question', async () => {
-    using copy = mkdtempDisposableSync(resolve(tmpdir(), 'selection-host-'));
-    const run = isolatedHost(copy.path);
-    const dest = resolve(copy.path, '.local/lean');
+  async function hostCopy(path) {
+    const run = isolatedHost(path);
+    const dest = resolve(path, '.local/lean');
     mkdirSync(dest);
     await backup(ledger, resolve(dest, '../synthetic.sqlite'));
+    return { dest, run };
+  }
+  await t.test('status can preview the required supplement without requesting it or changing the question', async () => {
+    using copy = mkdtempDisposableSync(resolve(tmpdir(), 'selection-host-'));
+    const { dest, run } = await hostCopy(copy.path);
     await backup(db, resolve(dest, 'selection.sqlite'));
     const args = ['--import', './lean/host.fixture.mjs', 'lean/cli.mjs', 'status', card.id, '--selection'];
     const draft = JSON.parse(run([...args, '--evidence'], {
@@ -386,14 +361,41 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   assert.equal(card.step, 'blind');
   // Explicit test contexts, confined to this memory database.
   const author = card.author;
-  const bundle = packet(card, ledger, folder.path);
+  const facts = {
+    asin,
+    version: 1,
+    kit: 'square tray',
+    alternatives: 'different unit',
+    pricing: 'history',
+    fees: 'catalog',
+    risk: 'rim',
+    concerns: 'shape',
+    offer: q.offer,
+    sets: 200,
+    basis: 'reconstructed',
+    regularGoodsCny: 13800,
+    lines: [{ sku: 'square', qty: 200, unit: '套' }],
+  };
+  assert.throws(() => answer({ findings: facts }), /独立/);
+  const taskPacket = (options) => reviewTask(db, ledger, card.id, { at: clock, root: folder.path, ...options });
+  assert.throws(() => taskPacket(), /独立/);
+  process.env.CODEX_THREAD_ID = 'synthetic-reviewer';
+  const blind = taskPacket();
+  const { bundle } = blind;
+  const record = findings => ({ hash: digest(bundle), findings });
+  assert.deepEqual([blind.id, blind.step, blind.version, blind.batchQuestion, blind.question],
+    [card.id, 'blind', card.version, plan.question, current(card).question]);
+  assert.doesNotMatch(JSON.stringify(blind), /synthetic concern|synthetic opportunity|round tray is smaller|13800|goodsCnyPerSet|scenarios|receipt\.png|secret-store|score|grade|base64|regularBasis|firstDiscountBasis|inspected|advice/);
+  assert.equal(taskPacket({ image: 1 }).sha256, bundle.supplier.images[0].sha256);
+  assert.throws(() => taskPacket({ contrast: true }), /先提交/);
   assert.equal(bundle.origin.rows.length, 1);
   assert.equal(bundle.otherOrigins[0].rows[1].asin, peer.asin);
   for (const ref of returns) assert.ok(bundle.records.some((row) => row.ref.id === ref));
   assert.equal(bundle.pages[0].rows.length, 3);
   assert.equal(bundle.records.find((r) => r.ref.id === fees).fees[0].FinalFee.Amount, 7.5);
-  assert.equal(bundle.records.find((r) => r.ref.id === catalog).items[0].attributes.item_package_weight[0].value, 0.35);
-  assert.equal(bundle.records.find((r) => r.ref.id === catalog).items[0].attributes.bullet_point[0].value, 'square fitted rim');
+  const attributes = bundle.records.find(row => row.ref.id === catalog).items[0].attributes;
+  assert.equal(attributes.item_package_weight[0].value, 0.35);
+  assert.equal(attributes.bullet_point[0].value, 'square fitted rim');
   assert.equal(bundle.supplier.images.length, 2);
   assert.equal(bundle.supplier.receipts[0].rows[0].image, bundle.supplier.product);
   assert.deepEqual(bundle.supplier.receipts[0].attributes, [{ name: '是否有第三方检测报告', value: '没有' }]);
@@ -419,96 +421,372 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   assert.throws(() => reviewRead(other, ledger, folder.path, { image: 1 }));
   assert.throws(() => packet(other, ledger, folder.path));
   assert.throws(() => reviewRead(card, ledger, folder.path, { image: 0 }), /图号/);
-  assert.doesNotMatch(
-    JSON.stringify(bundle),
-    /round tray is smaller|synthetic opportunity|receipt.png|score|grade|secret-store|base64|regularBasis|firstDiscountBasis|inspected|advice/
-  );
-  const facts = {
-    asin,
-    version: 1,
-    kit: 'square tray',
-    alternatives: 'different unit',
-    pricing: 'history',
-    fees: 'catalog',
-    risk: 'rim',
-    concerns: 'shape',
-    offer: q.offer,
-    sets: 200,
-    basis: 'reconstructed',
-    regularGoodsCny: 13800,
-    lines: [{ sku: 'square', qty: 200, unit: '套' }],
-  };
-  const record = (findings) => ({ hash: digest(bundle), findings });
-  const check = (s, input, actor = 'test-reviewer') => ({ ...s, ...audit(s, input, ledger, folder.path, actor) });
-  assert.throws(() => check(card, record(facts), author), /独立/);
+  const check = (s, input, actor) => ({ ...s, ...audit(s, input, ledger, folder.path, actor) });
   const approval = { agrees: true, comparison: 'same set', sampleNote: '核对色差' };
   assert.throws(() => check(card, record({ ...facts, version: 2 })), /本版/);
-  const first = check(card, record(facts));
-  assert.throws(() => check(first, approval, 'another-reviewer'), /人员/);
-  assert.throws(() => check({ ...first, counterEvidence: 'changed' }, approval), /依据/);
-  assert.throws(() => check(first, { ...approval, agrees: false }), /矛盾/);
-  const issue = { stage: 'pricing', impact: 'smaller peer lowers the comparison price' };
-  assert.equal(check(first, { ...approval, agrees: false, conflict: issue }).review.conflict.stage, 'pricing');
-  const conflict = check(check(card, record({ ...facts, sets: 100 })), approval);
-  assert.equal(conflict.step, 'disputed');
+  const verdict = evidence => check(check(card, record(evidence)), approval).step;
   const { sets, regularGoodsCny, ...observations } = facts;
-  assert.equal(check(check(card, record(observations)), approval).step, 'preview');
+  assert.equal(verdict(observations), 'preview');
+  assert.equal(verdict({ ...facts, sets: 100 }), 'disputed');
   for (const changed of [{ regularGoodsCny: 1 }, { estimatedGoodsCny: 13800 },
     { lines: [{ sku: 'round', qty: 200, unit: '套' }] }]) {
-    assert.equal(check(check(card, record({ ...observations, ...changed })), approval).step, 'disputed');
+    assert.equal(verdict({ ...observations, ...changed }), 'disputed');
   }
-  assert.throws(() => answer(record(facts)), /独立/);
-  const taskPacket = (options) => reviewTask(db, ledger, card.id, { at: clock, root: folder.path, ...options });
-  assert.throws(() => taskPacket(), /独立/);
-  process.env.CODEX_THREAD_ID = 'synthetic-reviewer';
-  const blind = taskPacket();
-  assert.deepEqual(blind.bundle, bundle);
-  assert.deepEqual([blind.id, blind.step, blind.version, blind.batchQuestion, blind.question],
-    [card.id, 'blind', card.version, plan.question, current(card).question]);
-  assert.doesNotMatch(JSON.stringify(blind), /synthetic concern|synthetic opportunity|round tray is smaller|13800|goodsCnyPerSet|scenarios|receipt\.png|secret-store|score|advice/);
-  assert.equal(taskPacket({ image: 1 }).sha256, bundle.supplier.images[0].sha256);
-  assert.throws(() => taskPacket({ contrast: true }), /先提交/);
-  await t.test('case-only packet and host accept facts before comparison without an operator handoff', async () => {
-    using copy = mkdtempDisposableSync(resolve(tmpdir(), 'selection-host-'));
-    const run = isolatedHost(copy.path);
-    const dest = resolve(copy.path, '.local/lean');
-    mkdirSync(dest);
-    for (const { file } of [q.screen, q.rows[0].photo, q.receipt]) {
-      cpSync(resolve(folder.path, file), resolve(dest, file));
-    }
-    markSchemaCurrent(ledger, SELECTION_SCHEMA);
-    await backup(ledger, resolve(dest, '../synthetic.sqlite'));
-    await backup(db, resolve(dest, 'selection.sqlite'));
-    {
-      using local = new DatabaseSync(resolve(dest, 'selection.sqlite'));
-      local.prepare("UPDATE rehearsals SET state=json_set(state,'$.mode','selection','$.started',?,'$.deadline',?)")
-        .run(Date.parse(observation.start), Date.parse(observation.end));
-      local.exec("UPDATE cases SET state=json_set(state,'$.mode','selection')");
-    }
-    const call = (args, action) => JSON.parse(run(args, action, 'synthetic-reviewer'));
-    const readPacket = (...flags) => call(['--import', './lean/host.fixture.mjs', 'lean/cli.mjs',
-      'packet', card.id, '--selection', ...flags]);
-    const host = ['lean/host.fixture.mjs', 'review'];
-    const respond = (p, data) => call(host, {
-      op: 'answer', question: p.batchQuestion, asin: p.asin, answer: { id: p.id, question: p.question, ...data },
+  await t.test('authorized host carries two terms, five peers and two factories through isolated registration', async (t) => {
+    const other = { ...listing, asin: 'TEST000004', title: 'Bath stand', parent: 'P004000004' };
+    const skipped = { ...listing, asin: 'TEST000002', title: 'Small round tray', price: 31, parent: 'P002000002' };
+    const b = other.asin;
+    const prices = {}, operations = [], inspections = [], dispatched = [];
+    const peers = [22, 40, 60, 60, 65].map((price, i) => {
+      const asin = 'TEST00001' + i;
+      prices[asin] = price;
+      return { ...peer, asin, parent: 'P10000000' + i, price, amzUnit: 100, amzUnitDate: day };
     });
+    save('quota_remaining', {}, { remainingUnits: 20 });
+    const route = { route: 1, group: 'D', lower: true };
+    discovery(route, [listing, other, skipped].map(row => ({ ...row, monthlySales: 280 })));
+    const pages = [market('serving tray', [listing, skipped]), market('drinks tray', peers)];
+    const keyword = 'serving tray';
+    const researchInputs = { keywords: [keyword], mainKeyword: keyword, typePages: pages, marketComplete: true,
+      sameType: [asin, ...peers.map(p => p.asin)], inherited: [] };
+    const marketReads = [
+      ['keyword_batch_info', { keywords: [keyword] }, { month: '202611', items: [{ keyword, exactPpc: 0.81 }] }],
+      ['keyword_asin_list', { asins: [asin], variationScope: 'CURRENT' },
+        { dataRange: 'LAST_30_DAYS', items: [{ keyword, trafficShare: 0.4 }] }],
+      ['keyword_trend', { keyword }, { keyword, granularity: 'MONTH', series: { purchaseVolume: [
+        { date: '2026-09', value: 10 }, { date: '2026-10', value: null }, { date: '2026-11', value: 0 },
+      ] } }],
+    ];
+    const reused = marketReads.map(([tool, params, body]) => save(tool, params, body));
+    const stand = [market('bath stand', [other]), market('bath shelf', [other])];
+    const access = clearListing(b);
+    const parcel = parcelFor(b, 21, 13, 0.4);
+    const history = historyFor(b, 50);
+    markSchemaCurrent(ledger, SELECTION_SCHEMA);
+    using copy = mkdtempDisposableSync(resolve(tmpdir(), 'selection-host-'));
+    const { dest, run } = await hostCopy(copy.path);
+    let active, status, now = '2026-12-24T11:49:00Z';
+    let runner = run;
+    const call = (action, actor = 'operator') => {
+      const { result, pages, sends } = JSON.parse(runner(['lean/host.fixture.mjs', actor],
+        actor === 'review' ? { action } : { action, active, prices, now }, 'synthetic-' + actor));
+      inspections.push(...pages);
+      dispatched.push(...sends);
+      operations.push(action.op + (action.asin ? '-' + action.asin.at(-1) : ''));
+      return result;
+    };
+    const perform = (op, fields) => (status = call({ op, question: status?.question, ...fields }));
+    const task = (id = asin) => status.tasks.find(t => t.asin === id);
+    const choice = (asin, data, { id, question } = task(asin)) => ({ asin, answer: { id, question, ...data } });
+    const reply = (id, data) => perform('answer', choice(id, data));
+    const probe = (work) => {
+      using branch = mkdtempDisposableSync(resolve(tmpdir(), 'selection-host-'));
+      const prior = [status, active, operations.length, inspections.length, dispatched.length];
+      runner = isolatedHost(branch.path);
+      cpSync(resolve(copy.path, '.local'), resolve(branch.path, '.local'), { recursive: true });
+      work(resolve(branch.path, '.local/lean'));
+      [status, active, operations.length, inspections.length, dispatched.length] = prior;
+      runner = run;
+    };
+    perform('start');
+    perform('observe', route);
+    const shown = status.choices.map(c => c.row.asin);
+    assert.deepEqual(shown.toSorted(), [asin, skipped.asin, b]);
+    assert.ok(status.choices.every(c => c.listingAgeDays === 722 && c.receipts.length === 1));
+    perform('compare', { display: status.display, shown, selected: [asin, b], backup: [skipped.asin],
+      reason: 'Both $50 listings have 280 sales and ten reviews. A carries drinks, B stores towels. The $31 round tray has less room at equal demand.' });
+    assert.ok(status.tasks.every(t => t.step === 'spec'));
+    const units = [listing, other].map(row => choice(row.asin, {
+      text: row.title, description: row.title, buyerNeed: row === other ? 'store towels' : 'carry drinks',
+      core: row.title, components: spec.components, reason: 'one complete kit',
+      terms: { restrictions: row === other ? access : restrictions },
+    }));
+    probe(() => {
+      const group = { question: status.question, items: units };
+      perform('answer', units[0]);
+      const before = task().question;
+      perform('answers', group);
+      assert.deepEqual(status.results.map(r => r.status), ['rejected', 'applied']);
+      assert.equal(task().question, before);
+      assert.ok(perform('status').tasks.every(t => t.step === 'pricing'));
+    });
+    perform('answers', { items: units });
+    const standPrice = { pages: stand, comparables: [], packaging: [], reason: 'only the target', records: { [b]: history } };
+    probe(() => {
+      assert.throws(() => reply(asin, { comparables: [], packaging: [], reason: 'target only',
+        records: { [asin]: trend } }), /普通产品词/);
+      reply(b, standPrice);
+      assert.equal(task(b).canTake, false);
+      assert.equal(task(b).next, 'check_package');
+      assert.throws(() => perform('offerPage', { asin: b, cardQuestion: task(b).question }), /货源查看/);
+      reply(b, { terms: { catalog: parcel } });
+      assert.ok(task(b).canTake);
+    });
+    const comparison = { pages, comparables: [
+      { asin: skipped.asin, tier: 'excluded', reason: 'small round tray lacks handle' },
+      ...peers.map(({ asin }) => ({ asin, tier: 'direct', reason: 'complete tray' })),
+    ], packaging: [], records: { [asin]: trend }, reason: 'matching handled kit', terms: { ...terms, fees: [fees, upperFee] } };
+    perform('answers', { items: [choice(b, { ...standPrice, terms: { catalog: parcel } }), choice(asin, comparison)] });
+    assert.deepEqual(task().priceGaps.toSorted(), Object.keys(prices));
+    assert.deepEqual(task().selected, task().priceGaps);
+    assert.ok(task().canTake);
+    const first = checkout(dest, 'factory-one', '101');
+    const second = checkout(dest, 'factory-two', '102');
+    const targetImage = { ...first.record.rows[0].photo, asin, file: 'target.png' };
+    cpSync(resolve(dest, first.record.rows[0].photo.file), resolve(dest, targetImage.file));
+    first.record.rows[0].tiers[0].unitCny = first.record.rows[0].unitCny = first.selection.lines[0].unitCny = 275;
+    first.record.paidGoodsCny = 54999;
+    second.record.attributes = [{ name: 'Test report', value: 'Round tray only' }];
+    const take = (id, offer, question = status.question, cardQuestion = task(id).question) => {
+      active = { tabId: 't1', targetId: 'synthetic-' + offer, offer };
+      const offers = id === b ? [{ offer: '103', title: other.title }] :
+        [{ offer: '101', title }, { offer: '102', title, position: 33 }];
+      const result = task(id).offerPages?.length ? {} : { ref: first.record.screen, offers };
+      perform('take', { asin: id, binding: active, question, cardQuestion, ...result });
+      assert.equal(task(id).offerPages.length, 1);
+    };
+    const checkoutEvidence = ({ record, selection }, target, binding = status.browser.binding) => ({
+      capture: { ...record, currency: 'CNY', observedAt: now,
+        ui: { ...record.ui, selected: controls(selection), binding } },
+      material: { target, details: [{ ...record.screen, offer: record.offer }] },
+    });
+    const capture = (page, later) => {
+      take(asin, page.record.offer);
+      const { grade, reason, coreEvidence } = page.selection;
+      const judgment = { grade, reason, coreEvidence };
+      const data = checkoutEvidence(page, later ? undefined : targetImage);
+      assert.equal(status.browser.startedAt, new Date(now).toISOString());
+      if (later) {
+        const old = { ...data.capture, observedAt: '2026-12-24T11:49:59Z' };
+        assert.throws(() => reply(asin, { ...data, capture: old }), /window/);
+        assert.throws(() => reply(asin, { ...data, capture: { ...data.capture, paidGoodsCny: 1 } }), /first_order_total/);
+        assert.throws(() => reply(asin, { ...data, material: {} }), /备选/);
+      }
+      reply(asin, { ...data, selection: later ? undefined : judgment });
+      assert.ok(!status.browser);
+      return judgment;
+    };
+    const readGroup = (queries, evidence) => perform('reads', { progress: true,
+      items: queries.map(([tool, params], index) => ({ asin, cardQuestion: task().question,
+        request: { provider: 'sellersprite', tool, params: { marketplace: 'US', ...params }, evidence: index ? undefined : evidence } })),
+    });
+    const histories = () => readGroup(task().priceGaps.map(child => ['keepa_trend', { asin: child }]));
+    probe(() => {
+      const before = dispatched.length;
+      const early = histories();
+      assert.equal(early.results.filter(r => r.status === 'not_sent' && !r.id).length, 5);
+      assert.equal(dispatched.length, before);
+      assert.deepEqual(task().priceGaps.toSorted(), Object.keys(prices));
+      assert.throws(() => take(asin, '900'), /登记货源/);
+      perform('status');
+      assert.ok(!status.browser && !task().offerPages?.length);
+      take(asin, '101');
+      reply(asin, { quotes: [{ selection: { offer: '101', binding: status.browser.binding,
+        grade: 'red', mismatch: 'missing handle', reason: 'only a round tray' } }] });
+      assert.equal(status.browser, null);
+    });
+    capture(first);
+    assert.equal(task().next, 'wait_cost');
+    const { results } = histories();
+    assert.ok(results.every(r => r.status === 'reuse'), JSON.stringify(results));
+    assert.deepEqual(task().priceGaps, []);
+    assert.equal(task().next, 'check_second', JSON.stringify(task()));
+    now = '2026-12-24T11:50:00Z';
+    const judgment = capture(second, true);
+    assert.equal(task().next, 'wait_quote');
+    const [{ receipt, lines }] = task().captures;
+    assert.deepEqual(lines, second.selection.lines);
+    assert.equal(task().captures.length, 1);
+    const selected = selection => ({ quotes: [{ capture: receipt.sha256, selection }] });
+    const decide = { op: 'answer', question: status.question, ...choice(asin, selected(judgment)) };
+    probe(() => {
+      take(asin, '101');
+      const { binding } = status.browser;
+      assert.throws(() => reply(asin, selected({ ...judgment, binding })), /先保存本页/);
+      assert.equal(perform('status').browser.binding, binding);
+      assert.equal(task().captures[0].receipt.sha256, receipt.sha256);
+    });
+    probe(() => {
+      const question = status.question, cardQuestion = task(b).question;
+      status = call(decide);
+      take(b, '103', question, cardQuestion);
+      assert.throws(() => perform('release', { asin: b, binding: 'old-lease' }), /窗口归属/);
+    });
+    take(b, '103');
+    const lease = { asin: b, question: status.question, binding: status.browser.binding };
+    const standTask = task(b);
+    const count = inspections.length;
+    assert.throws(() => reply(asin, selected({ grade: 'green' })), /match/);
+    assert.throws(() => reply(asin, selected({ ...judgment, lines })), /勿重填/);
+    for (const ref of [receipt, second.record.rows[0].photo, targetImage]) probe(folder => {
+      writeFileSync(resolve(folder, ref.file), 'changed');
+      assert.throws(() => call(decide), /file_digest/);
+    });
+    probe(() => {
+      reply(asin, { correct: 'spec', reason: 'two trays per pack' });
+      assert.equal(task().version, 2);
+      assert.throws(() => call(decide), /批次问题/);
+      assert.equal(status.browser.asin, b);
+    });
+    status = call(decide);
+    assert.equal(task().step, 'research', JSON.stringify(task()));
+    assert.equal(status.browser.asin, b);
+    const { results: evidence } = readGroup(marketReads, researchInputs);
+    assert.deepEqual(evidence.map(e => e.id), reused, JSON.stringify(evidence));
+    reply(asin, { marketComplete: true, checks: card.checks, entryReason: 'complete kit',
+      counterEvidence: 'low peer and report covers only a round tray' });
+    assert.equal(status.browser.asin, b);
+    assert.equal(task().step, 'blind');
+    const trayId = task().id;
+    const readPacket = (...flags) => {
+      const result = JSON.parse(run(['--import', './lean/host.fixture.mjs', 'lean/cli.mjs',
+        'packet', trayId, '--selection', ...flags], null, 'synthetic-review'));
+      operations.push('packet' + flags.join(''));
+      return result;
+    };
+    const respond = (p, data) => call({ op: 'answer', question: p.batchQuestion, ...choice(p.asin, data, p) }, 'review');
     const a = readPacket();
-    assert.deepEqual(a, JSON.parse(JSON.stringify(blind)));
+    assert.equal(a.bundle.supplier.receipts.length, 2);
+    assert.equal(a.bundle.supplier.listings[0].rows[1].position, 33);
+    assert.doesNotMatch(JSON.stringify(a), /regularGoodsCny|counterEvidence|synthetic concern|grade|secret-store/);
     assert.throws(() => readPacket('--contrast'), /先提交/);
-    assert.throws(() => call(host, { op: 'status' }), /独审授权/);
-    assert.deepEqual(respond(a, { hash: a.hash, findings: observations }), { id: a.id, step: 'contrast' });
-    assert.equal(readPacket().procurement, undefined);
-    const b = readPacket('--contrast');
-    assert.equal(b.hash, a.hash);
-    assert.equal(b.version, a.version);
-    assert.equal(b.procurement.regularGoodsCny, 13800);
+    assert.throws(() => call({ op: 'status' }, 'review'), /独审授权/);
+    const [cheaper] = a.bundle.supplier.receipts.toSorted((x, y) => x.rows[0].unitCny - y.rows[0].unitCny);
+    const { sku, qty, unit } = cheaper.rows[0];
+    const findings = { asin: a.asin, version: a.version, kit: 'handled tray', alternatives: 'first shop costs more',
+      pricing: 'one low peer', fees: 'US parcel', risk: 'rim', concerns: cheaper.attributes[0].value, offer: cheaper.offer,
+      basis: 'reconstructed', lines: [{ sku, qty, unit }], regularGoodsCny: cheaper.paidGoodsCny + cheaper.firstDiscountCny };
+    assert.deepEqual(respond(a, { hash: a.hash, findings }), { id: a.id, step: 'contrast' });
+    const compared = readPacket('--contrast');
+    assert.equal(compared.hash, a.hash);
+    assert.equal(compared.version, a.version);
+    assert.equal(compared.procurement.regularGoodsCny, findings.regularGoodsCny);
+    assert.equal(compared.procurement.freightCny, 12);
     assert.throws(() => respond(a, approval), /问题已变化/);
-    assert.deepEqual(respond(b, approval), { id: a.id, step: 'preview' });
+    assert.deepEqual(respond(compared, approval), { id: a.id, step: 'preview' });
+    assert.equal(inspections.length, count);
+    perform('report');
+    assert.equal(status.report.cards.length, 1, JSON.stringify(status.report.unfinished));
+    const [preview] = status.report.cards;
+    probe(folder => {
+      // The stand still owns its original page after the tray was signed.
+      const answer = checkoutEvidence(checkout(folder, 'stand-shop', '103'), { ...targetImage, asin: b }, lease.binding);
+      perform('answer', { question: lease.question, ...choice(b, answer, standTask) });
+      assert.equal(status.browser, null);
+      assert.equal(task(b).captures.length, 1);
+      assert.equal(status.previews, 1);
+    });
+    // Each branch reconnects to its own copy of the same approved version.
+    const stored = () => JSON.parse(runner(['--import', './lean/host.fixture.mjs', 'lean/cli.mjs',
+      'status', a.id, '--selection', '--full'], null, 'synthetic-operator'));
+    const correct = (correct, extra) => perform('answer',
+      choice(asin, { correct, reason: 'checked against current kit', ...extra }, stored()));
+    probe(() => {
+      correct('spec');
+      assert.equal(stored().superseded, asin + '-v2');
+      assert.equal(status.previews, 0);
+      assert.equal(task().step, 'spec');
+      assert.ok(!task().spec && !task().selected && !task().captures && !task().reuse);
+      assert.equal(status.browser.binding, lease.binding);
+    });
+    const priorSends = dispatched.length;
+    for (const reprice of [false, true]) probe(() => {
+      const { screen, offer } = second.record;
+      if (reprice) {
+        correct('sourcing');
+        perform('release', lease);
+        take(asin, offer);
+        const { capture } = structuredClone(checkoutEvidence(second));
+        capture.rows[0].tiers[0].unitCny = capture.rows[0].unitCny = 105;
+        capture.paidGoodsCny = 20999;
+        reply(asin, { capture, selection: judgment, supersedes: receipt.sha256, reason: 'corrected tier' });
+      } else {
+        const interpretation = image => selected({ ...judgment, reason: 'Same kit. Confirm trim color at sampling.',
+          documents: [{ name: 'Test report', image, obtained: 'Title page only', applies: 'Other tray' }] });
+        assert.throws(() => correct('sourcing', interpretation('unseen')), /原图/);
+        correct('sourcing', interpretation(screen.sha256));
+        assert.equal(status.browser.binding, lease.binding);
+        assert.equal(inspections.length, count);
+      }
+      assert.equal(status.previews, 0);
+      assert.equal(task().reuse, preview.researchQuestion);
+      reply(asin, { reuse: task().reuse });
+      assert.throws(() => respond(compared, approval), /问题已变化/);
+      const next = stored();
+      assert.equal(next.step, 'blind');
+      assert.ok(!next.review);
+      assert.deepEqual(next.prices, preview.prices);
+      assert.deepEqual(next.facts, preview.facts);
+      assert.deepEqual(next.refs, preview.refs);
+      assert.equal(next.supply.factories, 2);
+      assert.equal(next.supply.selected.goodsCnyPerSet, reprice ? 105 : 69);
+      const expectImpact = (value, original) => reprice ? assert.ok(value < original) : assert.equal(value, original);
+      expectImpact(next.score.lower, preview.score.lower);
+      expectImpact(next.scenarios[0].margin, preview.scenarios[0].margin);
+      assert.equal(dispatched.length, priorSends);
+      if (!reprice) assert.match(documentNotes(next.supply.selected)[0], /Title page only.*Other tray/);
+      t.diagnostic(JSON.stringify({ correction: reprice ? 'unit-price' : 'same-kit', cost: next.supply.selected.goodsCnyPerSet,
+        margin: next.scenarios[0].margin, score: next.score.lower, step: next.step, checks: inspections.length - count,
+        sends: dispatched.length - priorSends }));
+    });
+    const before = library(status.report).refresh().previews[0];
+    assert.equal(before.formalDeliveries, 0);
+    perform('preview', { artifact: status.artifact });
+    const wait = { ...lease, cardQuestion: standTask.question, reason: 'missing shelf dimensions',
+      resumeWhen: 'verified shelf measurements' };
+    assert.throws(() => perform('wait', { ...wait, binding: 'old-lease' }), /窗口归属/);
+    perform('wait', wait);
+    assert.equal(status.browser, null);
+    assert.equal(status.waiting[0].asin, b);
+    perform('close', { reason: 'isolated single-case exercise complete' });
+    perform('report');
+    perform('register', { artifact: status.artifact });
+    perform('report');
+    assert.equal(status.report.formalDeliveries, 1);
+    assert.equal(status.report.red, 1);
+    const [delivered] = status.report.cards;
+    const final = library(status.report);
+    const [book] = final.refresh().batches;
+    const { summary, details } = final.item(book.id, 1);
+    assert.equal(summary.asin, before.cards[0].asin);
+    assert.equal(summary.cost, before.cards[0].cost);
+    assert.equal(details.scores.length, 21);
+    assert.match(details.checkout.sources, /适用独立货源 2 家/);
+    assert.match(details.checkout.settlement, /国内运费另列 .*12/);
+    assert.match(final.read(book.id).html, /可能推翻判断的证据 · low peer and report covers only a round tray/);
+    assert.ok(details.prices.some(s => s.includes('TEST000010') && s.includes('低于价线')));
+    assert.equal(delivered.review.approved, preview.review.approved);
+    assert.deepEqual(delivered.prices.historySummary, { count: 5, passing: 4, medianUsd: 60 });
+    assert.equal(delivered.supply.selected.regularGoodsCny, 13800);
+    assert.equal(delivered.supply.selected.goodsCnyPerSet, 69);
+    assert.equal(delivered.supply.factories, 2);
+    assert.equal(delivered.supply.offers[0].scenarios.some(s => s.meetsFloor), false);
+    assert.match(delivered.counterEvidence, /round tray/);
+    assert.equal(delivered.score.items.length, 21);
+    assert.equal(delivered.score.covered, 54);
+    assert.equal(delivered.score.lower, 42.73865525308095);
+    assert.equal(delivered.score.bid.price, 0.81);
+    const meter = status.report.spending.sellersprite;
+    assert.equal(operations.length, 25);
+    assert.partialDeepStrictEqual(meter, { attempts: 5, completed: 5, known: 5, held: 0, reused: 10 });
+    assert.deepEqual(dispatched.toSorted(), Object.keys(prices));
+    assert.deepEqual(inspections, ['101', '101', '102', '102', '103']);
+    t.diagnostic(JSON.stringify({ operations, inspections, dispatched, meter, prices, pages, comparisons: delivered.prices.peers.map(p => p.usd),
+      input: digest({ listing, other, skipped, peers, prices, terms, comparison, first: first.selection, second: second.selection,
+        marketReads, researchInputs, checks: card.checks }), reused, coverage: delivered.score.covered,
+      items: delivered.score.items.length, facts: delivered.supply.offers.map(q => [q.goodsCnyPerSet, q.freightCny]),
+      score: delivered.score.lower, registered: status.report.registered, approve: delivered.review.approved,
+      margins: delivered.scenarios.map(s => [s.saleUsd, s.margin]), suppliers: delivered.supply.checkedFactories }));
   });
   answer(record(facts));
-  const comparison = reviewRead(card, ledger, folder.path);
+  assert.throws(() => check(card, approval, 'another-reviewer'), /人员/);
+  assert.throws(() => check({ ...card, counterEvidence: 'changed' }, approval), /依据/);
+  assert.throws(() => check(card, { ...approval, agrees: false }), /矛盾/);
+  const issue = { stage: 'pricing', impact: 'smaller peer lowers the comparison price' };
+  assert.equal(check(card, { ...approval, agrees: false, conflict: issue }).review.conflict.stage, 'pricing');
   assert.equal(taskPacket().procurement, undefined);
-  assert.equal(taskPacket({ contrast: true }).procurement.regularGoodsCny, 13800);
+  const comparison = taskPacket({ contrast: true });
+  assert.equal(comparison.procurement.regularGoodsCny, 13800);
   assert.equal(comparison.procurement.offer, q.offer);
   assert.equal(comparison.procurement.factory, receipts[0].factory);
   assert.deepEqual(comparison.procurement.alternatives[0].aliases, receipts[0].aliases);
@@ -592,11 +870,7 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   assert.equal(read().previews, 1);
   // A later price is attached to the original child after sign-off. The
   // stale gap note cannot survive, and the original factory is still counted.
-  const low = save(
-    'keepa_trend',
-    { asin: peer.asin },
-    { asin: peer.asin, ts: [89, 1, 0].map((d) => Date.parse(day) / 1000 - d * 86400), series: { buybox: [31, 31, 31] } }
-  );
+  const low = historyFor(peer.asin, 31);
   const late = { ...reviewed, reads: [{ id: low, tool: 'keepa_trend', provider: 'sellersprite', step: 'sourcing' }] };
   const setCard = (value) => db.prepare('UPDATE cases SET state=? WHERE id=?').run(JSON.stringify(value), card.id);
   setCard(late);
@@ -607,38 +881,31 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   const branch = resolve(folder.path, 'price-change.sqlite');
   await backup(db, branch);
   using correction = new DatabaseSync(branch);
-  const corrected = get(correction, card.id, ledger);
+  const revisedCard = () => get(correction, card.id, ledger);
+  let revised = batchStatus(correction, ledger, id, null, clock, folder.path);
+  const change = (op, data) => revised = batchStatus(correction, ledger, id,
+    { op, asin, question: revised.question, ...data }, clock, folder.path);
+  const update = data => change('answer', { answer: { id: card.id, question: revised.tasks[0].question, ...data } });
+  const corrected = revisedCard();
   assert.equal(corrected.review, null);
-  assert.deepEqual(
-    corrected.prices.options.map((p) => p.saleUsd),
-    [50, 31]
-  );
-  const again = submit(
-    correction,
-    ledger,
-    { id: card.id, question: current(corrected).question, priceGaps, terms: { fees: [fees, feeFor(31)] } },
-    folder.path,
-    id
-  );
+  assert.deepEqual(corrected.prices.options.map(p => p.saleUsd), [50, 31]);
+  update({ priceGaps, terms: { fees: [fees, feeFor(31)] } });
+  const again = revisedCard();
   assert.deepEqual([again.supply.action, again.supply.factories, again.supply.crossing], ['check_second', 1, true]);
   // A real correction reaches the same report and restores the vacancy.
   // Both offers fit the basic kit but neither supports the premium price.
   const secondPage = checkout(folder.path, 'shop-b', '003');
   const offer = secondPage.record.offer;
-  let revised = batchStatus(correction, ledger, id, null, clock, folder.path);
-  const change = (op, data) => revised = batchStatus(correction, ledger, id,
-    { op, asin, question: revised.question, ...data }, clock, folder.path);
   change('offerPage', { cardQuestion: revised.tasks[0].question, offers: [{ offer, title: 'square tray' }] });
   change('take', { binding: { loggedIn: true, tabId: 't2', targetId: 'synthetic', offer } });
   secondPage.record.ui.binding = revised.browser.binding;
   const alt = secondPage.read(again.spec);
   const objection = (quote, child = asin) => ({ receipt: quote.receipt, selection: { ...quote.selection,
     priceConflicts: [{ scope: 'price', asin: child, feature: 'missing insulated cover', impact: 'cannot support the premium tier' }] } });
-  const revise = (...quotes) => change('answer', { answer: { id: again.id, question: revised.tasks[0].question,
-    quotes, reason: 'both lack the premium cover' } });
+  const revise = (...quotes) => update({ quotes, reason: 'both lack the premium cover' });
   assert.throws(() => revise(objection(alt, 'unrelated')), /定价子体/);
   revise(objection(q), objection(alt));
-  const held = get(correction, again.id, ledger);
+  const held = revisedCard();
   assert.deepEqual([held.step, held.outcome, held.supply.factories], ['closed', 'pending_value', 2]);
   assert.deepEqual([revised.previews, revised.report.shortfall, revised.supply.remaining], [0, 5, 5]);
   const lead = revised.report.unfinished.find((r) => r.asin === asin).lead;
@@ -647,8 +914,10 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   assert.equal(held.review, null);
   change('reconsider', { change: { kind: 'correction', addresses: lead.reason, quote: 'insulated cover',
     reason: 'cover applies to the other variant', reference: 'variant comparison' } });
-  const reopened = JSON.parse(correction.prepare('SELECT state FROM rehearsals WHERE id=?').get(id).state);
-  assert.equal(reopened.events.at(-1).correct, 'sourcing');
+  assert.equal(get(correction, again.id).step, 'closed');
+  change('compare', { display: revised.display, shown: revised.choices.map(r => r.row.asin), selected: [asin],
+    reason: 'new evidence on premium cover' });
+  assert.equal(get(correction, again.id).step, 'sourcing');
   setCard(reviewed);
   const pool = db.prepare('SELECT state FROM candidate_pool').get().state;
   db.prepare("UPDATE candidate_pool SET state=json_set(state,?,json_object('exclude','禁售'))").run(
@@ -672,18 +941,6 @@ test('synthetic discovery to isolated export, with two distinct review phases an
   assert.equal(plan.report.afterDeadline, 1);
   assert.equal(read(null, 103).report.checkedAt, 101);
   assert.equal(get(db, card.id).frozen, true);
-  const workbench = library(plan.report);
-  const [book] = workbench.refresh().batches;
-  const { details } = workbench.item(book.id, 1);
-  assert.ok(details.samples.includes('核对色差'));
-  assert.ok(details.reviewNotes.includes(comparison.procurement.documentNotes[0]));
-  const cited = (id) => details.scores[id - 1].refs.map((n) => details.evidence[n - 1]);
-  assert.ok(cited(1).some((r) => r.sha && /keepa_trend.*series.buybox/.test(r.source) && r.cited.includes(2)));
-  assert.ok(cited(1).some((r) => r.sha && /sp_api_read_only.*FeeDetailList/.test(r.source)));
-  assert.ok(cited(16).some((r) => r.sha && /category_demand_report.*dataStatus/.test(r.source)));
-  assert.equal(cited(20)[0].url, source.url);
-  assert.equal(cited(20)[0].excerpt, source.text);
-  assert.doesNotMatch(JSON.stringify(details), /synthetic-reviewer|secret-store|receipt\.png/);
   const savedBatch = JSON.parse(db.prepare('SELECT state FROM rehearsals WHERE id=?').get(id).state);
   assert.equal(savedBatch.decisions, undefined);
   assert.equal(savedBatch.unapplied[0].status, 'failed_known');
@@ -712,8 +969,17 @@ test('synthetic discovery to isolated export, with two distinct review phases an
       assert.equal(registered, true);
       assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
       const { batches: [served] } = await (await fetch(url + 'api/library')).json();
-      assert.deepEqual([served.id, served.cards.length, served.formalDeliveries], [book.id, 1, 0]);
+      assert.deepEqual([served.id, served.cards.length, served.formalDeliveries], [digest(plan.report), 1, 0]);
       const details = await (await fetch(url + 'api/card/' + served.id + '/1')).json();
+      assert.ok(details.samples.includes('核对色差'));
+      assert.ok(details.reviewNotes.includes(comparison.procurement.documentNotes[0]));
+      const cited = (id) => details.scores[id - 1].refs.map((n) => details.evidence[n - 1]);
+      assert.ok(cited(1).some((r) => r.sha && /keepa_trend.*series.buybox/.test(r.source) && r.cited.includes(2)));
+      assert.ok(cited(1).some((r) => r.sha && /sp_api_read_only.*FeeDetailList/.test(r.source)));
+      assert.ok(cited(16).some((r) => r.sha && /category_demand_report.*dataStatus/.test(r.source)));
+      assert.equal(cited(20)[0].url, source.url);
+      assert.equal(cited(20)[0].excerpt, source.text);
+      assert.doesNotMatch(JSON.stringify(details), /synthetic-reviewer|secret-store|receipt\.png/);
       assert.equal(details.scores.length, 21);
       assert.match(details.reviewNotes.join(''), /自述.*没有.*本次未取得证明.*实际持有情况未知/);
       assert.match(details.checkout.sources, /适用独立货源 1 家/);
@@ -788,17 +1054,8 @@ test('restored checkout reaches both tariff calculations, correction revokes the
   const stop = run([30], [first, second]);
   assert.equal(stop.action, 'stop');
   const wait = run([50], [first], { returnRate: null });
-  const asOf = '2026-12-24';
   const option = (asin, gross, discount) => {
-    const history = priceHistory(
-      { asin, availableDate: '2025-01-01' },
-      {
-        asin,
-        ts: [89, 1, 0].map((d) => Date.parse(asOf) / 1000 - d * 86400),
-        series: { buybox: Array(3).fill(gross), couponHistory: Array(3).fill(discount) },
-      },
-      asOf
-    );
+    const history = priceHistory({ asin, availableDate: '2025-01-01' }, historySeries(asin, gross, discount), day);
     return { asin, history, ref: { id: asin }, usd: history.selected.medianUsd };
   };
   const dual = (peer, offers, withFee = true) =>
@@ -874,7 +1131,7 @@ test('SKU, supplier, actual view, binding, attachments and observation must all 
     (row) => (row.ui.blurred = false),
     (row) => (row.ui.destination = '上海'),
     (row) => (row.observedAt = '2026-12-23T12:00:00Z'),
-    (row) => (row.specHash = specHash({ ...spec, version: 2 })),
+    (row) => (row.specHash = digest({ ...spec, version: 2 })),
     (row) => (row.screen.file = 'missing.png'),
     (row) => (row.rows[0].photo.file = 'receipt.png'),
     (row) => (row.rows[0].photo = row.screen),
@@ -899,12 +1156,9 @@ test('SKU, supplier, actual view, binding, attachments and observation must all 
 
 test('mixed checkout uses the actual settlement, records component sum and does not invent minimums', () => {
   using folder = mkdtempDisposableSync(resolve(temp, 'basket-'));
-  const { record, selection, read } = checkout(folder.path);
+  const { record, selection, read, regularOrder } = checkout(folder.path);
   const mixed = { ...spec, components: [...spec.components, { id: 'insert', perSet: 2 }] };
-  record.firstOrder = false;
-  delete record.paidGoodsCny;
-  delete record.firstDiscountCny;
-  Object.assign(record, { regularGoodsCny: 385, regularBasis: '常规商品金额 ¥385' });
+  regularOrder(385, '常规商品金额 ¥385');
   for (const [index, id, qty, unitCny] of [
     [0, 'kit', 100, 2],
     [1, 'insert', 200, 1],
@@ -918,6 +1172,18 @@ test('mixed checkout uses the actual settlement, records component sum and does 
   const q = read(mixed);
   assert.partialDeepStrictEqual(q, { sets: 100, regularGoodsCny: 385, lineTotalCny: 400, goodsCnyPerSet: 3.85 });
   assert.equal(q.rows[0].moq, null);
+  const material = { target: { ...q.rows[0].photo, asin: mixed.asin }, results: [q.screen],
+    details: [{ ...q.screen, offer: q.offer }] };
+  const selected = controls(selection);
+  const save = () => saveCheckout(folder.path, mixed, { ...record, currency: 'CNY' }, observation, material);
+  assert.throws(save, /selected_row/);
+  record.ui.selected = selected;
+  assert.partialDeepStrictEqual(save().selection.lines, selection.lines);
+  record.rows[0].sku = 'other-size';
+  assert.throws(save, /selected_row/);
+  record.rows[0].sku = 'insert';
+  selected[1].qty--;
+  assert.throws(save, /selected_row/);
   record.rows[0].qty = selection.lines[1].qty = 199;
   assert.equal(read(mixed).valid, false);
 });
@@ -943,11 +1209,9 @@ test('two matching singles form one unit only from the actual same-factory quant
 
 test('individual pieces, sale packs and pack multiples are each converted once', () => {
   using folder = mkdtempDisposableSync(resolve(temp, 'pack-'));
-  const { record, selection, read } = checkout(folder.path);
+  const { record, selection, read, regularOrder } = checkout(folder.path);
   const ten = { ...spec, components: [{ id: 'kit', perSet: 10 }] };
-  Object.assign(record, { regularGoodsCny: 1260, regularBasis: '整单常规价', firstOrder: false });
-  delete record.paidGoodsCny;
-  delete record.firstDiscountCny;
+  regularOrder(1260, '整单常规价');
   const sale = { qty: 126, unitCny: 10, unit: '袋' };
   Object.assign(selection.lines[0], sale);
   Object.assign(record.rows[0], sale, { pieces: 8, multiple: 2, moq: null, tiers: [{ min: 100, unitCny: 10 }] });
@@ -1009,11 +1273,9 @@ test('recalculate stop after correction, keep lower quote and distinguish a lead
   first.scenarios = scenarios(0.27, 0.33);
   assert.equal(sourcing([first], options).action, 'check_second');
   const second = checkout(folder.path, 'shop-b');
-  Object.assign(second.record, { firstOrder: false, regularGoodsCny: 13000, regularBasis: '常规整单' });
+  second.regularOrder(13000, '常规整单');
   second.record.rows[0].unitCny = second.selection.lines[0].unitCny = 65;
   second.record.rows[0].tiers = [{ min: 200, unitCny: 65 }];
-  delete second.record.firstDiscountCny;
-  delete second.record.paidGoodsCny;
   const other = { ...second.read(), scenarios: scenarios(0.29, 0.35) };
   assert.equal(sourcing([first, { ...other, aliases: [first.factory] }], options).action, 'check_second');
   assert.equal(sourcing([first, { ...other, offer: first.offer }], options).factories, 1);

@@ -1,6 +1,6 @@
 import { BUSINESS_THRESHOLDS as policy } from '../src/business-thresholds.mjs';
 import { canonicalJson, nonemptyStr as text } from '../src/utils/objects.mjs';
-import { usSampling, listingFields, readUS } from './domestic-us.mjs';
+import { usSampling, listingParams, readUS } from './domestic-us.mjs';
 
 // Owner decisions 2026-12-26, 第四路从国内商品反查美亚 and 第五路批量关键词预筛.
 // These caps govern new lookups, never the shared pool or scoring.
@@ -18,8 +18,6 @@ const domestic = [
   { opportunity: '商机选品', new_arrival: '人气新品榜' },
   { domestic_rising: '近期趋势', supplier_new: '上新' },
 ];
-const etsy = 'https://www.etsy.com/featured/the-etsy-edit';
-const pinterest = 'https://trends.pinterest.com/?country=US';
 const check = (condition, message) => {
   if (!condition) throw Error(message);
 };
@@ -58,8 +56,12 @@ export function externalStart(route, round) {
         arguments: { query: 'subreddit:BuyItForLife AND flair:Request', searchType: 'post', timeRange: 'week' },
       },
     },
-    page('pinterest', pinterest, '美国购物趋势', { order: 'outbound_clicks', fields: ['category', 'change'] }),
-    page('etsy', etsy, 'The Etsy Edit', { fields: ['title', 'url', 'currency', 'price', 'physical'] }),
+    page('pinterest', 'https://trends.pinterest.com/?country=US', '美国购物趋势', {
+      order: 'outbound_clicks', fields: ['category', 'change'],
+    }),
+    page('etsy', 'https://www.etsy.com/featured/the-etsy-edit', 'The Etsy Edit', {
+      fields: ['title', 'url', 'currency', 'price', 'physical'],
+    }),
   ];
 }
 
@@ -163,17 +165,12 @@ export function externalPage(request, { body, ref, params, status = 'ok' }) {
         canonicalJson(params.arguments) === canonicalJson(expected.params.arguments),
       '求购帖检索条件不符'
     );
-  } else if (source === 'pinterest') {
-    const url = pageAddress(body.url);
-    check(
-      url.origin + url.pathname + url.search === pinterest &&
-        body.view === 'shopping' &&
-        body.order === 'outbound_clicks',
-      '需要美国购物趋势的站外点击榜'
-    );
   } else {
     const url = pageAddress(body.url);
-    check(url.origin + url.pathname + url.search === etsy, '需要 Etsy 综合精选首页');
+    const expectedPage = url.origin + url.pathname + url.search === expected.params.url;
+    if (source === 'pinterest')
+      check(expectedPage && body.view === 'shopping' && body.order === expected.params.order, '需要美国购物趋势的站外点击榜');
+    else check(expectedPage, '需要 Etsy 综合精选首页');
   }
   if (source !== 'reddit') {
     check(body.items.length || body.empty === true, '未见有效空页依据');
@@ -188,6 +185,8 @@ export function externalPage(request, { body, ref, params, status = 'ok' }) {
   return page;
 }
 
+const productFields = new Set([...Object.keys(listingParams()), 'keyword', 'sales'].map((key) => key.toLowerCase()));
+
 function productRequest(plan, idea) {
   return {
     route: plan.route,
@@ -196,17 +195,7 @@ function productRequest(plan, idea) {
     idea,
     provider: 'sellersprite',
     tool: 'asin_list',
-    params: {
-      marketplace: 'US',
-      keyword: idea.keyword,
-      bestSellingVariant: true,
-      price: { min: policy.minimum_reference_price_usd },
-      sales: { min: limits.minSales },
-      orderField: 'total_units',
-      desc: true,
-      page: { cursor: 0, size: limits.products },
-      includeFields: [...listingFields],
-    },
+    params: { ...listingParams(), keyword: idea.keyword, sales: { min: limits.minSales } },
   };
 }
 
@@ -224,19 +213,7 @@ function matchesProduct(params, keyword) {
     params.sales?.min === limits.minSales &&
     params.price.max == null &&
     params.sales.max == null &&
-    Object.keys(params).every((k) =>
-      [
-        'marketplace',
-        'keyword',
-        'bestsellingvariant',
-        'orderfield',
-        'desc',
-        'page',
-        'price',
-        'sales',
-        'includefields',
-      ].includes(k.toLowerCase())
-    )
+    Object.keys(params).every((key) => productFields.has(key.toLowerCase()))
   );
 }
 
@@ -258,9 +235,15 @@ export function externalProducts(request, { body, ref, params }) {
 
 const monthKey = (value) => typeof value === 'string' && /^\d{4}(0[1-9]|1[0-2])$/.test(value);
 
+function matchesMetrics({ ref, params, body }, month) {
+  return sellerRef(ref, 'keyword_batch_info') &&
+    params?.marketplace === 'US' && Array.isArray(params.keywords) &&
+    Array.isArray(body?.items) && monthKey(body.month) && (!month || body.month === month);
+}
+
 // Only verified current receipts supplied by the shared lookup layer may be
 // reused. A previously seen word or a different archive month is insufficient.
-export function directions(pages, choices, { month, reused = [], metrics = [], findProduct } = {}) {
+export function directions(pages, choices, { month, metrics = [], findProduct } = {}) {
   const { route, round } = pages[0];
   if (route === 4) check(choices.length <= limits.directions, '两榜合计最多五个方向');
   const missing = new Set(externalStart(route, round).map((r) => r.source));
@@ -298,26 +281,21 @@ export function directions(pages, choices, { month, reused = [], metrics = [], f
     keywords.add(normalize(keyword));
     refs.forEach((id) => used.add(id));
     const idea = { need, keyword: keyword.trim(), reason, sources: refs.map((id) => origins.get(id)) };
-    const prior = reused.find((r) => matchesProduct(r.params, keyword)) ?? findProduct?.(productRequest(plan, idea));
-    if (prior) plan.reused.push(externalProducts(productRequest(plan, idea), prior));
-    else plan.ideas.push(idea);
+    const request = productRequest(plan, idea);
+    const prior = findProduct?.(request);
+    if (prior) plan.reused.push(externalProducts(request, prior));
+    else {
+      plan.ideas.push(idea);
+      plan.requests.push(request);
+    }
   }
-  if (plan.ideas.length <= limits.directions) {
-    plan.requests = plan.ideas.map((idea) => productRequest(plan, idea));
-    return plan;
-  }
+  if (plan.ideas.length <= limits.directions) return plan;
+  plan.requests = [];
   plan.needsChoice = true;
   plan.month = month ?? null;
-  plan.cached = metrics.filter(
-    (r) =>
-      monthKey(month) &&
-      r.body?.month === month &&
-      r.params?.marketplace === 'US' &&
-      Array.isArray(r.params.keywords) &&
-      r.ref?.tool === 'keyword_batch_info' &&
-      sellerRef(r.ref, 'keyword_batch_info') &&
-      Array.isArray(r.body.items)
-  );
+  plan.cached = monthKey(month)
+    ? metrics.filter((r) => r.ref?.tool === 'keyword_batch_info' && matchesMetrics(r, month))
+    : [];
   const known = new Set(plan.cached.flatMap((r) => r.params.keywords.map(normalize)));
   const pending = plan.ideas.map((idea) => idea.keyword).filter((term) => !known.has(normalize(term)));
   for (let i = 0; i < pending.length; i += limits.keywordBatch) {
@@ -341,18 +319,14 @@ export function externalMetrics(plan, receipts) {
   for (const [i, response] of [...receipts, ...plan.cached].entries()) {
     const { body, params, ref } = response;
     check(
-      sellerRef(ref, 'keyword_batch_info') &&
-        params?.marketplace === 'US' &&
-        Array.isArray(params.keywords) &&
-        Array.isArray(body?.items) &&
-        monthKey(body.month) &&
-        (!plan.month || body.month === plan.month) &&
-        (i >= receipts.length || expected.delete(batch(params))),
+      matchesMetrics(response, plan.month) && (i >= receipts.length || expected.delete(batch(params))),
       '词表来源、月份或关键词不符'
     );
+    const fields = ['avgPrice', 'purchaseVolume', 'avgReviews', 'exactPpc', 'monopolyClickRate', 'searchVolume'];
+    const byTerm = Map.groupBy(body.items, (item) => text(item.keyword) ? normalize(item.keyword) : null);
     for (const word of params.keywords) {
-      const row = body.items.find((item) => text(item.keyword) && normalize(item.keyword) === normalize(word));
-      const fields = ['avgPrice', 'purchaseVolume', 'avgReviews', 'exactPpc', 'monopolyClickRate', 'searchVolume'];
+      const key = normalize(word);
+      const row = byTerm.get(key)?.[0];
       const data = Object.fromEntries(
         fields.map((key) => [key, row?.resultStatus !== 'no_data' && Number.isFinite(row?.[key]) ? row[key] : null])
       );
@@ -360,7 +334,7 @@ export function externalMetrics(plan, receipts) {
         data.avgPrice == null || data.purchaseVolume == null
           ? null
           : data.avgPrice >= policy.minimum_reference_price_usd && data.purchaseVolume > 0;
-      metrics.set(normalize(word), { month: body.month, ref, preferred, ...data });
+      metrics.set(key, { month: body.month, ref, preferred, ...data });
     }
   }
   return plan.ideas.map((idea) => ({ ...idea, metrics: metrics.get(normalize(idea.keyword)) }));

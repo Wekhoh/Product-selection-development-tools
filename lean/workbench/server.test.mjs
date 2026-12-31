@@ -24,7 +24,17 @@ const sample = {
   newAvgSales: 487,
   raw: 'never-export',
 };
-function demo(registered, category = sample) {
+const selected = {
+  from: '2026-09-28',
+  through: asOf,
+  count: 89,
+  recentUsd: 32,
+  heavy: true,
+};
+const peer = { asin: 'TEST000002', usd: 35, history: { selected } };
+
+function demo(registered, { category = sample, peers = [peer], asin = 'TEST000001' } = {}) {
+  const prices = priceScenarios({ asin, usd: 40, history: { selected } }, peers);
   const bids = [{ keyword: 'test kit', exactPpc: 0.7, searchVolume: 310, month: '202611' }];
   const market = {
     asOf,
@@ -34,16 +44,16 @@ function demo(registered, category = sample) {
       { asin: 'TEST000003', sameType: true, availableDate: '2026-10-19', monthlySales: 85, reviewCount: 1 },
     ],
   };
-  const scenarios = [40, 35].map((saleUsd, i) => ({
+  const scenarios = prices.options.map(({ saleUsd }, i) => ({
     saleUsd,
     margin: i ? 0.29 : 0.34,
-    contributionUsd: i ? 10.15 : 13.6,
+    contributionUsd: saleUsd * (i ? 29 : 34) / 100,
     netRevenueUsd: saleUsd,
     meetsFloor: !i,
     afterAdsMargin: i ? 0.14 : 0.19,
     fees: { goodsUsd: 4 },
   }));
-  const selected = {
+  const quote = {
     sets: 200,
     goodsCnyPerSet: 30,
     paidGoodsCny: 5999,
@@ -57,7 +67,7 @@ function demo(registered, category = sample) {
   const card = {
     asOf,
     id: 'case-test',
-    asin: 'TEST000001',
+    asin,
     version: 2,
     step: 'preview',
     review: { passed: true, reviewer: 'never-export' },
@@ -65,38 +75,17 @@ function demo(registered, category = sample) {
     target: { title: 'Sample' },
     bids,
     scenarios,
-    prices: {
-      options: [
-        { kind: 'target', saleUsd: 40 },
-        { kind: 'competitor', single: true, saleUsd: 35 },
-      ],
-      note: '1 款有效参照中，1 款达到售价门槛',
-      peers: [
-        {
-          asin: 'TEST000002',
-          usd: 35,
-          history: {
-            selected: {
-              from: '2026-09-28',
-              through: asOf,
-              count: 89,
-              recentUsd: 32,
-              heavy: true,
-            },
-          },
-        },
-      ],
-    },
+    prices,
     pages: [{ id: 3, day: asOf, tool: 'asin_list' }],
     refs: [{ id: 2, day: asOf, tool: 'category_report_detail' }],
     evidenceRefs: {
-      3: [{ id: 1, path: 'items[].exactPpc' }],
+      3: [{ id: 1, path: 'items[].exactPpc', keyword: bids[0].keyword }],
       4: [{ id: 2, path: 'totalSales' }],
       9: [{ id: 2, path: 'sellerConcentration' }],
-      12: [{ id: 3, path: 'items[1]' }],
+      12: [{ id: 3, path: 'items[1]', fields: ['parent', 'monthlySales'] }],
     },
     facts: {},
-    supply: { selected, crossing: true },
+    supply: { selected: quote, crossing: scenarios.length > 1 },
     entryReason: '实物成套',
     counterEvidence: '定价不稳',
     missing: [],
@@ -115,11 +104,35 @@ function demo(registered, category = sample) {
   return { mode: 'replay', batch: 'synthetic', asOf, cards: [card], registered, shortfall: 4 };
 }
 
+async function loopback(t, options) {
+  const server = await startWorkbench(options);
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = new URL('http://127.0.0.1:' + server.address().port);
+  const request = globalThis.fetch;
+  const get = (path, init) => request(url.origin + path, init);
+  const json = async (path) => (await get(path)).json();
+  return { url, get, json };
+}
+
+function projected(report) {
+  const book = library(report);
+  const [batch] = book.refresh()[report.registered ? 'batches' : 'previews'];
+  return { batch, html: book.read(batch.id).html, ...book.item(batch.id, 1) };
+}
+
+async function chapters(t, report) {
+  installReader(t);
+  const { renderDetail } = await import('./detail.js');
+  const view = projected(report);
+  const { summary, details, batch } = view;
+  const read = (part) => renderDetail(summary, details, part, part, batch.cards).textContent;
+  return { ...view, read };
+}
+
 // Only the DOM operations needed for the original workbench reader. All fetches
 // below go to the actual loopback listener, including the front-end data reads.
-function element(tagName) {
+function element() {
   return {
-    tagName,
     dataset: {},
     parts: [],
     get textContent() { return this.parts.map((p) => p?.textContent ?? p).join(' '); },
@@ -144,7 +157,7 @@ function element(tagName) {
 }
 
 const header = new Map();
-function installReader(t, location, fetch) {
+function installReader(t, location = new URL('http://127.0.0.1/'), fetch = assert.fail) {
   const root = element();
   const handlers = {};
   const listen = (name, fn) => { handlers[name] = fn; };
@@ -189,6 +202,9 @@ function installReader(t, location, fetch) {
 test('工作台读取同版七章、非空竞价、双售价、评分和必要图，不写个人或交付记录', async (t) => {
   const input = demo(true);
   const fixture = input.cards[0];
+  // Exercise reports that only have the reference count in the note.
+  delete fixture.prices.historySummary;
+  delete fixture.prices.target;
   fixture.checks.rights.kind = 'design';
   fixture.checks.rights.sources = [
     { kind: 'mark', day: asOf, locator: '另一标识', url: 'https://example.org/mark' },
@@ -200,28 +216,22 @@ test('工作台读取同版七章、非空竞价、双售价、评分和必要�
     { id: 5, asin: fixture.asin, path: 'attributes.finish_type[0].value' },
     { url: 'https://example.org/finish', text: 'Factual source', day: asOf },
   ];
-  fixture.evidenceRefs[12][0].fields = ['parent', 'monthlySales'];
-  fixture.evidenceRefs[3][0].keyword = 'test kit';
-  const source = library(input);
-  const server = await startWorkbench({ library: source, port: 0 });
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const host = 'http://127.0.0.1:' + server.address().port;
-  const request = globalThis.fetch;
-  const get = (path, options) => request(host + path, options);
+  const { get, url, json } = await loopback(t, { library: library(input) });
   const {
     batches: [batch],
     previews,
-  } = await (await get('/api/library')).json();
+  } = await json('/api/library');
   assert.deepEqual(previews, []);
   assert.equal(batch.rights_flagged, 1);
   assert.equal(batch.yellow, 1);
   const [card] = batch.cards;
   assert.deepEqual([card.demand, card.days, card.share], ['100,000', 30, '57.06%']);
-  assert.equal(card.scored, input.cards[0].score.lower.toFixed(2) + '–' + input.cards[0].score.upper.toFixed(2));
+  assert.equal(card.scored, fixture.score.lower.toFixed(2) + '–' + fixture.score.upper.toFixed(2));
   assert.equal(card.cost, '¥30.00');
   assert.equal(card.pre, '29.00%–34.00%');
-  const detail = await (await get('/api/card/' + batch.id + '/1')).json();
+  const detail = await json('/api/card/' + batch.id + '/1');
   assert.equal(detail.uid, card.uid);
+  assert.equal(detail.prices[0], '1 款有效参照中，1 款达到售价门槛');
   assert.partialDeepStrictEqual(detail.rights.flags[0], { checked_on: asOf, locator: '图 3', url: 'https://example.org/design' });
   assert.equal(detail.scores.length, 21);
   assert.deepEqual(
@@ -232,16 +242,17 @@ test('工作台读取同版七章、非空竞价、双售价、评分和必要�
     detail.newcomers.map((m) => [m.asin, m.days]),
     [['TEST000003', 68]]
   );
-  assert.match(detail.evidence[detail.scores[8].refs[0] - 1].source, /category_report_detail.*sellerConcentration/);
-  assert.match(detail.evidence[detail.scores[11].refs[0] - 1].source, /asin_list.*items\[1\]/);
-  assert.match(detail.evidence[detail.scores[11].refs[0] - 1].source, /parent、monthlySales/);
-  assert.equal(detail.evidence[detail.scores[16].refs[0] - 1].sha, 'original-hash');
-  assert.match(detail.evidence[detail.scores[2].refs[0] - 1].source, /test kit/);
+  const cited = (id) => detail.evidence[detail.scores[id - 1].refs[0] - 1];
+  assert.match(cited(3).source, /test kit/);
+  assert.match(cited(9).source, /category_report_detail.*sellerConcentration/);
+  assert.match(cited(12).source, /asin_list.*items\[1\].*parent、monthlySales/);
+  assert.equal(cited(17).sha, 'original-hash');
   assert.deepEqual(
     detail.scenes.map((s) => s.sale),
     [40, 35]
   );
   assert.doesNotMatch(JSON.stringify([detail, batch]), /never-export|NaN|undefined/);
+  assert.equal(detail.figures.length, 3);
   for (const fig of detail.figures) {
     const response = await get(fig.src);
     assert.equal(response.headers.get('content-type'), 'image/png');
@@ -278,19 +289,17 @@ test('工作台读取同版七章、非空竞价、双售价、评分和必要�
   assert.equal((await get('/api/library', { headers: { origin: 'https://example.org' } })).status, 403);
   assert.equal((await get('/preview/' + batch.id)).status, 404);
 
-  const { root } = installReader(t, new URL(batch.href, host), get);
+  const { root } = installReader(t, new URL(batch.href, url), get);
   const { loadCatalog } = await import('./common.js');
-  const { comparisonFields, comparisonTable } = await import('./ui.js');
-  assert.deepEqual(
-    comparisonFields([card], ['demand', 'share']).map((f) => f.read(card)),
-    ['小类 100,000 件 / 30 天', '57.06%']
-  );
-  const matrix = comparisonTable([card, { ...card, n: 2 }], {
-    diff: false,
-    corner: element('th'),
-    header: (c) => ({ ...element('th'), textContent: c.title }),
-  });
-  assert.ok(matrix.table.textContent.includes(card.title));
+  const { pair } = await import('./board.js');
+  const cards = [card, { ...card, uid: 'other', n: 2, title: '另一款' }];
+  const state = { selected: cards.map(c => c.uid) };
+  const matrix = pair({ cards, state }, card);
+  assert.ok(matrix.textContent.includes(card.title));
+  assert.match(matrix.textContent, /另一款.*小类 100,000 件 \/ 30 天.*57\.06%/);
+  assert.match(JSON.stringify(matrix), /#p2-sales/);
+  state.diff = true;
+  assert.match(pair({ cards, state }, card).textContent, /已收起 [1-9].*疑似侵权.*首批预计.*待核评分/);
   const { readDetail, mountReader } = await import('./reader.js');
   const view = {};
   const render = mountReader(await loadCatalog(), view);
@@ -324,7 +333,12 @@ test('工作台读取同版七章、非空竞价、双售价、评分和必要�
 });
 
 test('按高成本估算保留实付与运费，每个售价的余量、券费和反证分别可查', async (t) => {
-  const report = demo(true);
+  const report = demo(true, { peers: [
+    peer,
+    { ...peer, asin: 'TEST000004', usd: 25 },
+    { asin: 'TEST000005', status: 'failed' },
+    { asin: 'TEST000006', status: 'truncated' },
+  ] });
   const [card] = report.cards;
   const q = card.supply.selected;
   delete q.regularGoodsCny;
@@ -338,28 +352,15 @@ test('按高成本估算保留实付与运费，每个售价的余量、券费�
   card.facts.restriction = { status: 'brand_only' };
   card.demand = [{ channel: 'MONTH', metric: 'purchaseVolume', status: 'truncated' },
     { channel: 'MONTH', metric: 'searchVolume', status: 'observed', absentMonths: 1, missing: 3 }];
-  card.prices.target = { ...card.prices.peers[0], asin: card.asin, usd: 40 };
-  card.prices.peers.push(
-    { ...card.prices.peers[0], asin: 'TEST000004', usd: 25 },
-    { asin: 'TEST000005', status: 'failed' },
-    { asin: 'TEST000006', status: 'truncated' }
-  );
-  card.prices.note = '2 款有效参照中，1 款达到售价门槛';
   card.score.market.selected[0].natural = 0;
   card.scenarios.forEach((s, i) => {
     s.costRoomUsd = i ? -0.35 : 1.6;
     s.fees.couponUsd = i ? null : 0;
     s.weightConflict = { itemKg: 0.9, packageKg: 0.35, feesChanged: false };
   });
-  const book = library(report);
-  const [batch] = book.refresh().batches;
-  const { summary, details } = book.item(batch.id, 1);
-  installReader(t, new URL('http://127.0.0.1/'), assert.fail);
+  const { batch, summary, read, html } = await chapters(t, report);
   const { board } = await import('./board.js');
-  const { renderDetail } = await import('./detail.js');
-  const read = (part) => renderDetail(summary, details, part, part, batch.cards).textContent;
   const grid = board({ ...batch, state: { selected: [], view: 3 } }, summary, batch.cards);
-  const html = book.read(batch.id).html;
   for (const output of [grid.textContent, read('summary'), read('sample'), html]) {
     assert.match(output, /按高成本估算/);
     assert.doesNotMatch(output, /补件估算|常规结算|还原常规|厂家实结|test@example|undefined|NaN/);
@@ -374,9 +375,6 @@ test('按高成本估算保留实付与运费，每个售价的余量、券费�
 });
 
 test('三类价格、购买口径、缺日区间、品牌依赖和可分厂标在同版报告可核', async (t) => {
-  const report = demo(true);
-  const [card] = report.cards;
-  const { selected } = card.prices.peers[0].history;
   const demand = (source, units, display) => ({ source, units, display, day: asOf, origin: { id: 80, raw: 'never-export' } });
   const peers = [
     { asin: 'TEST000002', usd: 32.99, demand: demand('amzUnit', 50), history: {
@@ -386,11 +384,11 @@ test('三类价格、购买口径、缺日区间、品牌依赖和可分厂标�
     { asin: 'TEST000005', status: 'insufficient', history: { snapshots: [
       { key: 'price', count: 75, windowDays: 90, missingDays: 15, boundsUsd: [44.99, 49.99] }] } },
   ];
-  card.prices = priceScenarios({ asin: card.asin, usd: 40, history: { selected } }, peers);
+  const report = demo(true, { peers });
+  const [card] = report.cards;
   card.prices.observed = { count: 4, below: 1, passing: 1, crossing: 1, missing: 1, ungrouped: [],
     parents: [{ lowUsd: 24.98, highUsd: 24.98 }, { lowUsd: 32.99, highUsd: 32.99 },
       { parent: 'PARENT0001', band: 'crossing', lowUsd: 27.31, highUsd: 49.99 }, { lowUsd: null, highUsd: null }] };
-  Object.assign(card.scenarios[1], { saleUsd: 32.99, netRevenueUsd: 32.99, contributionUsd: 32.99 * 0.29 });
   card.scenarios[1].weightConflict = { itemKg: 0.78925, packageKg: 0.789, itemWeight: { value: 1.74, unit: 'lb' },
     displayMatch: true, bracketChanged: false, floorChanged: false };
   card.score = score(card.scenarios);
@@ -403,13 +401,7 @@ test('三类价格、购买口径、缺日区间、品牌依赖和可分厂标�
   card.risk = 'ordinary';
   card.checks.rights = { sources: [], feature: '未见固定图案',
     removableMark: { feature: '挂签厂标', source: '款式图', check: '核无标报价' } };
-  const book = library(report);
-  const [batch] = book.refresh().batches;
-  const { summary, details } = book.item(batch.id, 1);
-  installReader(t, new URL('http://127.0.0.1/'), assert.fail);
-  const { renderDetail } = await import('./detail.js');
-  const read = (part) => renderDetail(summary, details, part, part, batch.cards).textContent;
-  const { html } = book.read(batch.id);
+  const { batch, details, read, html } = await chapters(t, report);
   assert.equal(batch.ordinary, 1);
   for (const text of [html, read('market')]) {
     assert.match(text, /4 个可比父体.*跨线 1 个，缺价 1 个.*有效 3 款，达线 1 款.*含低价的中位数 \$27\.31.*目标价 \$40\.00，竞品单款价 \$32\.99/);
@@ -437,7 +429,7 @@ test('不适用售价只留反证，线索和未启动的来源不冒充已交�
   report.unfinished = [{ asin: 'TEST000003', outcome: 'pending_value', lead: {
     buyerNeed: '户外收纳', reason: '缺核心配置 <script> test@example.org', raw: 'never-export',
     scenarios: [{ kind: 'competitor', saleUsd: 69, margin: 0.4386, applicable: false }] } }];
-  const { root } = installReader(t, new URL('http://127.0.0.1/'), assert.fail);
+  const { root } = installReader(t);
   const { mountReader } = await import('./reader.js');
   for (const n of [1, 0]) {
     if (!n) {
@@ -445,9 +437,7 @@ test('不适用售价只留反证，线索和未启动的来源不冒充已交�
       report.shortfall = 5;
       Object.assign(report.coverage, { '1:A': 'empty', '2:shop': 'missing_prerequisite', '3:A': 'failed' });
     }
-    const source = library(report);
-    const [batch] = source.refresh().previews;
-    const { html } = source.read(batch.id);
+    const { batch, html } = projected(report);
     mountReader({ books: [batch] }, {})?.();
     assert.equal(batch.card_count, n);
     if (n) {
@@ -466,54 +456,41 @@ test('不适用售价只留反证，线索和未启动的来源不冒充已交�
 });
 
 test('只剩目标价时披露另一侧缺口，普通实结与补件估算分别列示', () => {
-  const report = demo(false);
+  const report = demo(false, { peers: [{ asin: 'TEST000002', status: 'not_requested' }] });
   const [card] = report.cards;
-  card.prices.options.pop();
   card.prices.temporary = true;
-  card.prices.historySummary = { count: 0, passing: 0, medianUsd: null };
-  card.prices.peers = [{ asin: 'TEST000002', status: 'not_requested' }];
-  card.prices.note = '暂无有效竞品价';
-  card.scenarios.pop();
   card.score = score(card.scenarios);
-  card.supply.crossing = false;
   Object.assign(card.supply.selected, { basis: 'regular', reconstructed: false, extraCnyPerSet: 1, goodsCnyPerSet: 31 });
-  const book = library(report);
-  const [batch] = book.refresh().previews;
-  const { summary, details: { checkout } } = book.item(batch.id, 1);
+  const { summary, details: { checkout }, html } = projected(report);
   assert.match(summary.why, /缺达标竞品价/);
   assert.match(checkout.settlement, /实结 ¥6000\.00/);
   assert.match(checkout.money, /¥6200\.00.*含补件估算/);
-  assert.match(book.read(batch.id).html, /全新品临时价 · 目标价 \$40\.00，无达线竞品价.*TEST000002.*未查/);
+  assert.match(html, /全新品临时价 · 目标价 \$40\.00，无达线竞品价.*TEST000002.*未查/);
 });
 
-test('样本缺项不借用其他集中度，真实零、无适用均值与无效类目分开', () => {
-  function projected(category) {
-    const book = library(demo(true, category));
-    return book.item(book.refresh().batches[0].id, 1);
-  }
-  const missing = projected({ ...sample, sellerConcentration: null, newAvgSales: null });
+test('样本缺项不借用其他集中度，真实零、无适用均值与无效类目分开', async (t) => {
+  const projectCategory = (overrides) => projected(demo(true, { category: { ...sample, ...overrides } }));
+  const missing = projectCategory({ sellerConcentration: null, newAvgSales: null });
   assert.equal(missing.summary.share, '—');
   assert.equal(missing.summary.demand, '100,000');
   assert.equal(missing.details.scores[8].range, null);
   assert.match(missing.details.scores[10].result, /平均月销量暂缺/);
-  const empty = projected({ ...sample, totalSales: 0, newCount: 0, newAvgSales: 0 });
+  const empty = projectCategory({ totalSales: 0, newCount: 0, newAvgSales: 0 });
   assert.deepEqual([empty.summary.demand, empty.summary.share], ['0', '—']);
   assert.deepEqual(empty.details.scores[9].range, [0, 0]);
   assert.match(empty.details.scores[10].result, /无新品/);
-  const other = projected({ ...sample, categoryId: 'other' });
+  const other = await chapters(t, demo(true, { category: { ...sample, categoryId: 'other' } }));
   assert.deepEqual([other.summary.demand, other.summary.share], ['—', '—']);
-  assert.doesNotMatch(JSON.stringify(other.details.competition), /57\.06%/);
+  assert.doesNotMatch(other.read('market'), /57\.06%/);
 });
 
 test('预览只在预览入口出现，缺图或不受信的图源不可显示', async (t) => {
   const report = demo(false);
-  const server = await startWorkbench({ library: library(report) });
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const get = (path) => fetch('http://127.0.0.1:' + server.address().port + path);
+  const { get, json } = await loopback(t, { library: library(report) });
   const {
     batches,
     previews: [book],
-  } = await (await get('/api/library')).json();
+  } = await json('/api/library');
   assert.deepEqual(batches, []);
   assert.equal((await get(book.href)).status, 200);
   assert.equal((await get('/batch/' + book.id)).status, 404);
@@ -527,29 +504,26 @@ test('预览只在预览入口出现，缺图或不受信的图源不可显示',
   assert.throws(() => library(report), /缺目标图/);
 });
 
+const emptyBatch = { asOf, batch: 'synthetic', mode: 'selection', cards: [], shortfall: 5 };
+
 test('同一入口增改、重排、撤回、故障恢复和定稿，旧详情与图片不能跨版', async (t) => {
-  const sample = demo(false);
-  const at = (minutes) => Date.parse('2026-12-26T00:00:00.000Z') + minutes * 60_000;
+  const at = (minutes) => Date.parse(asOf) + minutes * 60_000;
   const report = {
-    ...sample, mode: 'selection', target: 5, cards: [], shortfall: 5, deadline: at(130),
+    ...emptyBatch, registered: false, target: 5, deadline: at(130),
     timing: { observationAt: at(120), validAt120: null },
   };
   const makeCard = (n) => ({
-    ...sample.cards[0], mode: report.mode, batch: report.batch, id: 'test-' + n,
-    asin: 'TEST00000' + n, spec: { description: '测试款 ' + n },
+    ...demo(false, { asin: 'ITEM00000' + n }).cards[0],
+    mode: report.mode, batch: report.batch, id: 'test-' + n, spec: { description: '测试款 ' + n },
   });
   let failing = false;
-  const server = await startWorkbench({
+  const { url, get, json } = await loopback(t, {
     readReport() {
       if (failing) throw Error('never-export');
       return report;
     },
   });
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const url = new URL('http://127.0.0.1:' + server.address().port + '/');
-  const request = globalThis.fetch;
-  const get = (path, options) => request(new URL(path, url), options);
-  const preview = async () => (await (await get('/api/library')).json()).previews[0];
+  const preview = async () => (await json('/api/library')).previews[0];
   assert.equal((await get('/')).status, 200);
 
   // Hold an already returned response while the open reader changes versions.
@@ -657,12 +631,10 @@ test('同一入口增改、重排、撤回、故障恢复和定稿，旧详情�
 
 test('旧版登记不替代签审，已知零和未知分开，原报告安全展示提前收口原因', () => {
   const report = {
-    ...demo(false), mode: 'selection', cards: [], shortfall: 5, registered: true, formalDeliveries: 0,
+    ...emptyBatch, registered: true, formalDeliveries: 0,
     checkedAt: 100, firstVerified: 100, fifthVerified: 100, closeReason: '尚有未查项 <script> & test@example.org',
   };
-  const source = library(report);
-  const [batch] = source.refresh().batches;
-  const { html } = source.read(batch.id);
+  const { html } = projected(report);
   assert.match(html, /首张签审 未知.*第五张签审 未知.*120 分钟有效 未知.*共 0 张.*收口原因 · 尚有未查项 &lt;script&gt; &amp;/);
   assert.doesNotMatch(html, /<script>|example\.org/);
 });

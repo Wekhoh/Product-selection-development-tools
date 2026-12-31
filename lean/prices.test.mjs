@@ -27,6 +27,18 @@ const history = (row, series, offsets = [89, 1, 0]) => ({
   series,
 });
 
+const query = { keyword: 'bowl with lid', page: { cursor: '0', size: 100 }, orderfield: 'total_units', desc: true };
+function savePage(db, items, fields, status = 'completed') {
+  return saveReceipt(db, asOf, 'asin_list', { ...query, ...fields }, { items }, { status });
+}
+const discovery = (db, row = target) => savePage(db, [row], { sales: { min: 50 } });
+function saveHistory(db, row = target, series = { buybox: [45, 46, 47] }) {
+  return saveReceipt(db, asOf, 'keepa_trend', { asin: row.asin }, history(row, series));
+}
+const targetOnly = (db) => ({
+  comparables: [], packaging: [], records: { [target.asin]: saveHistory(db) }, reason: 'target only',
+});
+
 test('eligible on day 91, new exception before truncation, one per eligible FBA parent', () => {
   const young = listing('new', 90);
   const peers = Array.from({ length: 6 }, (_, index) => listing('young' + index, 60));
@@ -116,12 +128,13 @@ test('date and scope distinguish child purchase floors from representative estim
 test('a representative flag cannot qualify an estimate from a different observation', () => {
   const known = { ...listing('B900000001'), parent: 'P900000001', variations: 6, monthlySales: 162 };
   const unknown = { ...known, asin: 'B900000002', parent: 'P900000002', bestSellingVariant: undefined };
-  using db = ledger([known, unknown]);
-  const second = saveReceipt(db, asOf, 'asin_list',
-    { keyword: 'covered bowl', page: { cursor: 0, size: 100 }, orderfield: 'total_units', desc: true },
-    { items: [{ ...known, bestSellingVariant: false, monthlySales: 200 },
-      { ...unknown, bestSellingVariant: true, monthlySales: undefined }] });
-  const pages = [1, second].map((id) => ordinaryPage(db, id).ref);
+  using db = memoryLedger();
+  const first = savePage(db, [target, known, unknown]);
+  const second = savePage(db, [
+    { ...known, bestSellingVariant: false, monthlySales: 200 },
+    { ...unknown, bestSellingVariant: true, monthlySales: undefined },
+  ], { keyword: 'covered bowl', page: { cursor: 0, size: 100 } });
+  const pages = [first, second].map((id) => ordinaryPage(db, id).ref);
   const { market } = comparisonRows(db, { pages, asin: target.asin, asOf });
   assert.equal(purchaseEvidence(market.get(unknown.asin), asOf), null);
   const discovery = (fields) => {
@@ -136,7 +149,7 @@ test('a representative flag cannot qualify an estimate from a different observat
   assert.equal(discovery({ title: 'different unit' }), null);
   assert.equal(discovery({}).units, 50);
   assert.partialDeepStrictEqual(purchaseEvidence(market.get(known.asin), asOf),
-    { source: 'representative_variant', units: 162, origin: { id: 1, path: 'items[1]' } });
+    { source: 'representative_variant', units: 162, origin: { id: first, path: 'items[1]' } });
 });
 
 test('only the exact child and window can supply a displayed SIF purchase floor after ordinary evidence runs out', () => {
@@ -213,7 +226,7 @@ test('the family draw is stable before price reads and keeps all visible counter
   assert.partialDeepStrictEqual(mixed.observed, { count: 3, below: 1, passing: 0, crossing: 1, missing: 1 });
   using db = memoryLedger();
   const outsider = rows.find((row) => !sampled.includes(row.asin));
-  const id = saveReceipt(db, asOf, 'keepa_trend', { asin: outsider.asin }, history(outsider, { price: [80, 80, 80] }));
+  const id = saveHistory(db, outsider, { price: [80, 80, 80] });
   const result = priceFromOriginals(db, target, altered, asOf, { [outsider.asin]: id });
   assert.deepEqual(result.missing, [target.asin, ...sampled]);
   assert.equal(result.status, 'unknown');
@@ -238,8 +251,7 @@ test('all observed quotes, reliable history and passing prices remain separate t
   const records = {};
   const peers = [24.95, 27.08, 27.54, 32.99, null].map((price, i) => {
     const row = { ...listing('B90000000' + i), tier: 'direct', origin: { id: 8, path: 'items[' + i + ']' } };
-    if (price) records[row.asin] = saveReceipt(db, asOf, 'keepa_trend', { asin: row.asin },
-      history(row, { price: Array(3).fill(price) }));
+    if (price) records[row.asin] = saveHistory(db, row, { price: Array(3).fill(price) });
     return row;
   });
   const result = priceFromOriginals(db, target, peers, asOf, records);
@@ -334,25 +346,17 @@ test('recovery checks one source and UTC day at a time, preserving dated net and
   assert.equal(priceHistory(target, data, asOf).selected.key, 'price');
 });
 
-function ledger(others = []) {
-  const db = memoryLedger();
-  const add = (tool, body, params, status = 'completed') => saveReceipt(db, asOf, tool, params, body, { status });
-  const params = { keyword: 'bowl with lid', page: { cursor: '0', size: 100 }, orderfield: 'total_units', desc: true };
-  add('asin_list', { items: [target, ...others] }, params);
-  add('keepa_trend', history(target, { buybox: [45, 46, 47] }), { asin: target.asin });
-  add('asin_list', { items: [] }, params);
-  add('asin_list', { items: [] }, params, 'failed');
-  add('asin_list', { items: [target] }, { ...params, sales: { min: 50 } });
-  return db;
-}
-
 test('request failure, valid empty, filtered discovery, tampering, missing fields and zero', () => {
-  using db = ledger();
-  assert.deepEqual(ordinaryPage(db, 3).rows, []);
-  assert.throws(() => ordinaryPage(db, 4), /未成功/);
-  assert.throws(() => ordinaryPage(db, 5), /无发现筛选/);
-  db.exec("UPDATE api_request_ledger SET response_payload_json='{}' WHERE rowid=1");
-  assert.throws(() => receipt(db, 1, 'asin_list'), /摘要/);
+  using db = memoryLedger();
+  const observed = savePage(db, [target]);
+  const empty = savePage(db, []);
+  const failed = savePage(db, [], {}, 'failed');
+  const filtered = discovery(db);
+  assert.deepEqual(ordinaryPage(db, empty).rows, []);
+  assert.throws(() => ordinaryPage(db, failed), /未成功/);
+  assert.throws(() => ordinaryPage(db, filtered), /无发现筛选/);
+  db.prepare("UPDATE api_request_ledger SET response_payload_json='{}' WHERE rowid=?").run(observed);
+  assert.throws(() => receipt(db, observed, 'asin_list'), /摘要/);
   assert.deepEqual(field({ a: 0 }, 'a', true), { status: 'observed', value: 0 });
   assert.equal(field({}, 'a', true).status, 'missing');
   assert.equal(field({}, 'a', false).status, 'not_requested');
@@ -360,12 +364,20 @@ test('request failure, valid empty, filtered discovery, tampering, missing field
 
 const bowl = { ...purpose, text: 'with lid', description: 'bowl + lid', components: [{ id: 'bowl', perSet: 1 }] };
 
+function bowlCase(db, main, source, restrictions) {
+  let card = begin(db, main, { asin: target.asin, ...source });
+  const answer = data => card = submit(db, main, { id: card.id, question: current(card).question, ...data });
+  answer({ ...bowl, reason: 'matching lid', ...(restrictions && { terms: { restrictions } }) });
+  return { card, answer, restrictions };
+}
+
 test('answer binds version, literal and same originals, duplicate returns present state', () => {
   const peer = listing('B900000004');
   const extra = { ...listing('B900000005'), title: 'Replacement lid only', bestSellingVariant: false };
-  using main = ledger([peer, extra]);
+  using main = memoryLedger();
   using db = progress(':memory:');
-  const first = current(begin(db, main, { asin: target.asin, pages: [1] }));
+  const page = savePage(main, [target, peer, extra]);
+  const first = current(begin(db, main, { asin: target.asin, pages: [page] }));
   const spec = { ...bowl, id: first.id, question: first.question, reason: 'matched' };
   assert.throws(() => submit(db, main, { ...spec, text: 'three bowls' }));
   const next = current(submit(db, main, spec));
@@ -373,13 +385,14 @@ test('answer binds version, literal and same originals, duplicate returns presen
   const result = submit(db, main, {
     id: first.id,
     question: next.question,
+    singleTerm: 'no other name for this kit',
     comparables: [
       { asin: peer.asin, tier: 'direct', text: 'with lid', reason: 'same size and contents' },
       { asin: extra.asin, tier: 'excluded', text: 'lid only', reason: 'no bowl' },
     ],
     packaging: [],
+    records: { [target.asin]: saveHistory(main) },
     reason: 'one equivalent set',
-    records: { [target.asin]: 2 },
   });
   assert.equal(result.step, 'sourcing');
   assert.deepEqual(result.prices.peers.map((row) => row.asin), [peer.asin]);
@@ -390,73 +403,48 @@ test('answer binds version, literal and same originals, duplicate returns presen
 
 test('adopting an existing history preserves its slot even across an explicit pricing reset', () => {
   const peer = listing('B900000007');
-  using main = ledger([peer]);
+  using main = memoryLedger();
   using db = progress(':memory:');
-  const low = saveReceipt(main, asOf, 'keepa_trend', { asin: peer.asin }, history(peer, { price: [21, 21, 21] }));
+  const initial = savePage(main, [target, peer]);
+  const low = saveHistory(main, peer, { price: [21, 21, 21] });
   const others = Array.from({ length: 5 }, (_, i) => listing('B90000001' + i));
-  const page = saveReceipt(main, asOf, 'asin_list',
-    { keyword: 'sealed bowl', page: { cursor: 0, size: 100 }, orderfield: 'total_units', desc: true },
-    { items: others });
-  let card = begin(db, main, { asin: target.asin, pages: [1] });
-  const answer = (fields) => card = submit(db, main, {
-    id: card.id, question: current(card).question, packaging: [], reason: 'verify lid', ...fields,
-  });
-  answer(bowl);
+  const page = savePage(main, others, { keyword: 'sealed bowl', page: { cursor: 0, size: 100 } });
+  const { answer } = bowlCase(db, main, { pages: [initial] });
+  const price = (comparables, extra) => answer({ comparables, packaging: [], reason: 'verify lid', ...extra });
   const first = { asin: peer.asin, tier: 'different', reason: 'similar size' };
   const direct = { asins: others.map((p) => p.asin), tier: 'direct', reason: 'matching sizes' };
-  answer({ comparables: [first], records: { [peer.asin]: low } });
+  price([first], { records: { [peer.asin]: low }, singleTerm: 'only sourced term' });
   answer({ correct: 'pricing', reason: 'recheck the same set' });
-  answer({ pages: [page], comparables: [first, direct] });
-  assert.deepEqual(card.prices.peers.map((p) => [p.asin, p.usd]), [[peer.asin, 21]]);
+  const repeated = price([first, direct], { pages: [page] });
+  assert.deepEqual(repeated.prices.peers.map((p) => [p.asin, p.usd]), [[peer.asin, 21]]);
   answer({ correct: 'pricing', reason: 'the original is a replacement part' });
-  answer({ comparables: [{ ...first, tier: 'excluded', reason: 'lid only' }, direct] });
-  assert.equal(card.prices.peers.length, 4);
-  assert.ok(card.prices.peers.every((p) => p.asin !== peer.asin && p.status === 'not_requested'));
+  const { prices } = price([{ ...first, tier: 'excluded', reason: 'lid only' }, direct]);
+  assert.equal(prices.peers.length, 4);
+  assert.ok(prices.peers.every((p) => p.asin !== peer.asin && p.status === 'not_requested'));
 });
 
 test('a clearance target cannot be used for the sale price, whether marked on the original or identified later', () => {
   for (const fromPage of [true, false]) {
-    using main = ledger();
+    using main = memoryLedger();
     using db = progress(':memory:');
-    if (fromPage) {
-      const body = { items: [{ ...target, clearance: true }] };
-      main
-        .prepare('UPDATE api_request_ledger SET response_payload_json=?, payload_sha256=? WHERE rowid=5')
-        .run(JSON.stringify(body), digest(body));
-    }
-    const { id, question } = current(begin(db, main, { asin: target.asin, pages: [1], origin: 5 }));
-    const priced = current(submit(db, main, { ...bowl, id, question, text: 'bowl', description: 'bowl', reason: 'one' }));
-    const next = submit(db, main, {
-      id,
-      question: priced.question,
-      comparables: [],
-      packaging: [],
-      records: { [target.asin]: 2 },
-      clearance: !fromPage,
-      reason: 'clearance',
-    });
+    const origin = discovery(main, fromPage ? { ...target, clearance: true } : target);
+    const pages = [savePage(main, [target])];
+    const { answer } = bowlCase(db, main, { pages, origin });
+    const next = answer({ ...targetOnly(main), clearance: !fromPage, singleTerm: 'only sourced term' });
     assert.deepEqual(next.prices.options, []);
     assert.equal(next.step, 'pricing');
   }
 });
 
 test('a discovery target can be absent from the ordinary page, a new kit cannot inherit its quotation', () => {
-  using main = ledger();
+  using main = memoryLedger();
   using db = progress(':memory:');
-  const start = { asin: target.asin, origin: 5 };
-  const card = current(begin(db, main, start));
-  const bind = { ...bowl, id: card.id, question: card.question, reason: 'one' };
-  const price = current(submit(db, main, bind));
-  const data = {
-    id: card.id,
-    question: price.question,
-    comparables: [],
-    packaging: [],
-    records: { [target.asin]: 2 },
-    reason: 'none',
-  };
-  assert.throws(() => submit(db, main, { ...data, pages: [1, 3] }), /重复/);
-  const ordered = current(submit(db, main, { ...data, pages: [3] }));
+  const page = savePage(main, [target]);
+  const empty = savePage(main, []);
+  const { card, answer } = bowlCase(db, main, { origin: discovery(main) });
+  const data = { ...targetOnly(main), singleTerm: 'only sourced term' };
+  assert.throws(() => answer({ ...data, pages: [page, empty] }), /重复/);
+  const ordered = current(answer({ ...data, pages: [empty] }));
   assert.equal(ordered.step, 'sourcing');
   const change = { id: card.id, question: ordered.question, correct: 'spec', reason: 'different kit' };
   const replacement = submit(db, main, change);
@@ -473,54 +461,46 @@ function listedBowl(db, main, reasons) {
   const restrictions = saveReceipt(main, asOf, 'sp_api_read_only',
     { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin, conditionType: 'new_new' } },
     { restrictions: [{ reasons }] }, { provider: 'sp_api' });
-  const { id, question } = current(begin(db, main, { asin, origin: 5 }));
-  const card = submit(db, main, { ...purpose, id, question, text: 'Large bowl', description: target.title,
-    reason: 'matching lid', components: [{ id: 'kit', perSet: 1 }], terms: { restrictions } });
-  return { card, restrictions };
+  return bowlCase(db, main, { origin: discovery(main) }, restrictions);
 }
 
 test('an existing listing gate needs a scoped own-label judgment, which is lost when the kit changes', () => {
-  using main = ledger();
+  using main = memoryLedger();
   using db = progress(':memory:');
-  const { asin } = target;
-  let { card, restrictions } = listedBowl(db, main, [
+  const { card, restrictions, answer } = listedBowl(db, main, [
     { reasonCode: 'NOT_ELIGIBLE', message: 'This product has other listing limitations.' },
     { message: 'You need approval to list in this brand.' },
   ]);
-  const answer = (data) => card = submit(db, main, { id: card.id, question: current(card).question, ...data });
   assert.equal(accessReady(card), false);
   const listing = { id: restrictions, status: 'own_label', reason: 'gate covers this ASIN and its brand, new unbranded mold' };
   assert.throws(() => answer({ listing: { ...listing, id: restrictions + 1 } }), /原件/);
   assert.throws(() => answer({ listing: { ...listing, status: 'conditional' } }), /公开/);
-  answer({ listing });
-  assert.equal(accessReady(card), true);
-  answer({ comparables: [], packaging: [], records: { [asin]: 2 }, reason: 'target only' });
-  answer({});
-  assert.equal(card.facts.restriction.decision.id, restrictions);
-  answer({ correct: 'spec', reason: 'larger size' });
-  assert.equal(card.access, undefined);
-  assert.equal(accessReady({ ...card, mode: 'selection' }), false);
+  assert.equal(accessReady(answer({ listing })), true);
+  answer({ ...targetOnly(main), pages: [savePage(main, [])], singleTerm: 'only bowl' });
+  assert.equal(answer({}).facts.restriction.decision.id, restrictions);
+  const replacement = answer({ correct: 'spec', reason: 'larger size' });
+  assert.equal(replacement.access, undefined);
+  assert.equal(accessReady({ ...replacement, mode: 'selection' }), false);
 });
 
-test('a confirmed product prohibition ends immediately, brand approval permits early target sourcing with open comparison', () => {
+test('a prohibition ends immediately, brand-only still requires a covered roster including an exhausted draw', () => {
   for (const ban of [true, false]) {
-    using main = ledger();
+    using main = memoryLedger();
     using db = progress(':memory:');
-    const { asin } = target;
     const message = ban ? 'This product type is prohibited.' : 'Brand approval required.';
-    let { card, restrictions } = listedBowl(db, main, [{ message }]);
-    const reply = (data) => card = submit(db, main, { id: card.id, question: current(card).question, ...data });
+    const { card, restrictions, answer } = listedBowl(db, main, [{ message }]);
     if (ban) {
       assert.deepEqual([card.step, card.outcome, card.prices], ['closed', 'prohibited', undefined]);
       continue;
     }
     assert.equal(card.access.status, 'brand_only');
-    const pricing = { comparables: [], packaging: [], records: { [asin]: 2 }, reason: 'target only' };
-    reply(pricing);
-    assert.deepEqual([card.step, card.pendingComparison], ['sourcing', true]);
-    reply({});
-    assert.ok(card.missing.some((gap) => gap.includes('普通产品词')));
-    reply({ pages: [3], reuse: card.pricingQuestion, reason: 'empty page' });
-    assert.deepEqual([card.step, card.pendingComparison, card.terms.restrictions], ['sourcing', false, restrictions]);
+    const pricing = targetOnly(main);
+    assert.throws(() => answer(pricing), /普通产品词/);
+    const pages = [savePage(main, [])];
+    assert.throws(() => answer({ ...pricing, pages }), /第二词/);
+    const priced = answer({ ...pricing, pages, singleTerm: 'only bowl is sourced' });
+    assert.deepEqual([priced.step, priced.prices.peers, priced.terms.restrictions], ['sourcing', [], restrictions]);
+    const extra = savePage(main, [target]);
+    assert.throws(() => answer({ pages: [extra], comparables: [] }), /名单已锁/);
   }
 });

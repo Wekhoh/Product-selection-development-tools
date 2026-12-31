@@ -7,6 +7,7 @@ const scenario = [{ margin: 0.3, contributionUsd: 10 }];
 const grade = (points) => ({ points, source: 'original' });
 const result = (evidence) => score(scenario, evidence);
 const item = (evidence, id) => result(evidence).items[id - 1];
+const points = (output, ...ids) => ids.map((id) => output.items[id - 1].points);
 const primary = {
   asins: ['target'],
   variationscope: 'CURRENT',
@@ -72,11 +73,10 @@ test('all 21 supported items reach exactly 100 with native fields and permitted 
   assert.equal(full.exact.lower, '100/1');
   assert.equal(full.exact.upper, '100/1');
   assert.deepEqual(JSON.parse(JSON.stringify(full)).items, full.items);
-  assert.equal(result().covered, 30);
-  assert.equal(item({ judgements: { 20: grade(1) } }, 20).points, 1);
-  assert.equal(item({ judgements: { 20: grade(2) } }, 20).points, null);
-  assert.equal(item({ judgements: { 21: grade(0) } }, 21).points, 0);
-  assert.equal(item({ judgements: { 21: { points: 2 } } }, 21).points, null);
+  const unsourcedAccess = result({ judgements: { 20: grade(1), 21: { points: 2 } } });
+  const offScaleRights = result({ judgements: { 20: grade(2), 21: grade(0) } });
+  assert.deepEqual(points(unsourcedAccess, 20, 21), [1, null]);
+  assert.deepEqual(points(offScaleRights, 20, 21), [null, 0]);
 });
 
 test('paired profit floors use one scenario and exact fractions survive persistence', () => {
@@ -86,17 +86,16 @@ test('paired profit floors use one scenario and exact fractions survive persiste
   ]);
   assert.equal(paired.lower, 17.7);
   assert.equal(paired.upper, 19);
-  assert.deepEqual(
-    paired.items.slice(0, 2).map((row) => row.points),
-    [16.5, 1.2]
-  );
+  assert.deepEqual(points(paired, 1, 2), [16.5, 1.2]);
   const exact = score([{ margin: 1 / 3, contributionUsd: 0, exact: { margin: '1/3' } }]);
   assert.equal(exact.exact.lower, '77/6');
   assert.throws(() => score([]));
   const rejected = { margin: 0.55, contributionUsd: 41, applicable: false };
   assert.throws(() => score([rejected]), /适用于同套/);
+  const baseline = result();
+  assert.equal(baseline.covered, 30);
   const supported = score([rejected, ...scenario]);
-  assert.deepEqual(supported.exact, result().exact);
+  assert.deepEqual(supported.exact, baseline.exact);
   assert.deepEqual(supported.scenarios.map((s) => s.index), [1]);
 });
 
@@ -165,14 +164,11 @@ test('cohort report uses native fractions and actual denominator, with independe
   };
   const evidence = { nodeIdPath: 'path', category: body, returnRate: 0.065818 };
   const output = result(evidence);
-  assert.deepEqual(
-    [4, 7, 8, 9, 10, 11, 16].map((id) => output.items[id - 1].points),
-    [2.7466666666666666, 2.1525, 1.71825, 2.294, 0.9, 0.292, 2.68364]
-  );
+  assert.deepEqual(points(output, 4, 7, 8, 9, 10, 11, 16),
+    [2.7466666666666666, 2.1525, 1.71825, 2.294, 0.9, 0.292, 2.68364]);
   assert.equal(item({ ...evidence, nodeIdPath: 'other' }, 4).points, null);
-  const missing = { ...evidence, category: { ...body, sellerConcentration: undefined } };
-  assert.equal(item(missing, 9).points, null);
-  assert.equal(item(missing, 4).points, output.items[3].points);
+  const missing = result({ ...evidence, category: { ...body, sellerConcentration: undefined } });
+  assert.deepEqual(points(missing, 9, 4), [null, output.items[3].points]);
   const small = { ...body, sampleProducts: 50 };
   assert.equal(item({ ...evidence, category: small }, 10).points, null);
   assert.equal(item({ ...evidence, category: { ...small, fullCoverage: true } }, 10).points, 1.8);
@@ -195,8 +191,7 @@ test('independent launch pair sets both items, including a partial half point on
     output.market.selected.map((row) => row.asin),
     ['a', 'b']
   );
-  assert.equal(output.items[11].points, 4);
-  assert.equal(output.items[12].points, 0.5);
+  assert.deepEqual(points(output, 12, 13), [4, 0.5]);
   assert.equal(output.items[12].status, 'partial');
   assert.equal(output.covered, 34.5);
   assert.equal(output.lower, 19.5);
@@ -211,31 +206,18 @@ test('conflicting dates for one child stay pending, an independently old sibling
   for (const sample of [market(child, older), { ...market(older), supplement: [child] }]) {
     const output = result({ market: sample });
     assert.deepEqual(output.market.pending, ['a']);
-    assert.deepEqual(
-      output.items.slice(11, 13).map((row) => row.points),
-      [null, null]
-    );
+    assert.deepEqual(points(output, 12, 13), [null, null]);
   }
   const sibling = { ...older, asin: 'other', sameType: false };
   const known = result({ market: market(child, older, sibling) });
-  assert.deepEqual(
-    known.items.slice(11, 13).map((row) => row.points),
-    [0, 0]
-  );
+  assert.deepEqual(points(known, 12, 13), [0, 0]);
   const partial = result({ market: market(child, older, launch('b', 100, 1)), exposure: [natural('b', 0.7)] });
-  assert.deepEqual(
-    partial.items.slice(11, 13).map((row) => [row.status, row.points]),
-    [
-      ['partial', 2],
-      ['partial', 0.5],
-    ]
-  );
+  assert.deepEqual(points(partial, 12, 13), [2, 0.5]);
+  for (const id of [12, 13]) assert.equal(partial.items[id - 1].status, 'partial');
   const valid = { market: market(child, { ...child }, { ...sibling, availableDate: null }) };
-  assert.deepEqual(
-    launches(valid).selected.map((row) => [row.asin, row.days]),
-    [['a', 68]]
-  );
-  assert.deepEqual(launches(valid), result(valid).market);
+  const cohort = launches(valid);
+  assert.deepEqual(cohort.selected.map((row) => [row.asin, row.days]), [['a', 68]]);
+  assert.deepEqual(cohort, result(valid).market);
 });
 
 test('the newest complete observation wins before family selection, true conflicts stay local', () => {
@@ -251,9 +233,9 @@ test('the newest complete observation wins before family selection, true conflic
   assert.equal(launches({ market: market(old, sibling, fresh) }).selected[0].asin, 'b');
   const independent = launch('c', 85, 1);
   for (const patch of [{ parent: 'different' }, { monthlySalesScope: 'parent' }, { observedAt: old.observedAt }]) {
-    const evidence = { market: market(old, { ...fresh, ...patch }, independent) };
-    assert.equal(item(evidence, 12).status, 'partial');
-    assert.deepEqual(launches(evidence).selected.map((r) => r.asin), ['c']);
+    const output = result({ market: market(old, { ...fresh, ...patch }, independent) });
+    assert.equal(output.items[11].status, 'partial');
+    assert.deepEqual(output.market.selected.map((r) => r.asin), ['c']);
   }
 });
 

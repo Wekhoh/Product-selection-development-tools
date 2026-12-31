@@ -46,30 +46,29 @@ function picturePair(c, d, cover) {
   const alt = d.figures.map((_, i) => i !== index && i !== factory && picture(d.figures, i, 'thumb'));
   const target = box('rTarget', picture(d.figures, index), small(c.photoCaption), alt.some(Boolean) && box('rLine', alt));
   const panel = box('rFactory', picture(d.figures, factory, cover ? 'miniQuote' : 'rFigure'),
-    box('', el('strong', '', c.factory?.label || '缺 1688 结算截图'), c.order && small(c.order + ' 套报价')));
+    box('', el('strong', '', c.factory.label), c.order && small(c.order + ' 套报价')));
   return element('figure', cover ? 'coverPhoto' : 'rPair', target,
     cover ? box('photoFoot', box('', small('参考商品 ASIN'), sources(c)), panel) : panel);
 }
 function overview(c, d, rows) {
+  const { checkout } = d;
   const title = el('h1', c.title.length > 40 ? 'longTitle' : '', c.title);
   const badges = box('rLine', el('span', 'stage', c.stage),
     c.rights.flagged && jump('权利红标 · 疑似侵权', target(c, 'risk'), 'riskFlag'),
-    d.checkout && jump(d.checkout.label, target(c, 'sample'), 'grade ' + c.grade),
-    c.orderAlert && jump(c.orderAlert, target(c, 'sample'), 'grade yellow'),
+    jump(checkout.label, target(c, 'sample'), 'grade ' + c.grade),
     link(c, 'review', c.review, 'rMuted'), small('数据截至 ' + c.asOf));
   const main = box('rHighlight', stat(c, 'pre', '广告前毛利率', '每套贡献  ' + c.take),
     stat(c, 'scored', c.missing ? '已得分 · 已评 ' + c.covered + ' 分' : '当前得分 / ' + (c.full ?? '—'),
       c.pending.length ? `${c.pending.length} 项待核，共 ${c.missing ?? '—'} 分` : '全部已评分'));
   const ad = box('adRead', small('按售价的 15% 扣广告费后'), jump('毛利率  ' + c.post, target(c, 'after'), ''),
     jump('每套贡献  ' + c.earn, target(c, 'earn'), ''));
-  const stats = box('rStats', stat(c, 'price'), stat(c, 'cost', c.estimated ? '裸货 · ' + c.estimateLabel : undefined),
+  const stats = box('rStats', stat(c, 'price'), stat(c, 'cost', c.estimateLabel ? '裸货 · ' + c.estimateLabel : undefined),
     stat(c, 'demand', '小类样本销量'), stat(c, 'share'));
   const risks = note(c, 'risk', '专利与侵权 · ' + c.rights.status, c.rights.summary, c.rights.tone);
   const price = c.why && note(c, 'price', '参考售价 · ' + c.basis, c.why);
-  const checkout = d.checkout;
-  const order = checkout && note(c, 'sample', checkout.money,
+  const order = note(c, 'sample', checkout.money,
     [checkout.difference, checkout.basis, ...(checkout.grade === 'yellow' ? checkout.samples : [])].filter(Boolean).join(' · '), checkout.grade);
-  const prices = box('offerPairs', d.scenes.filter(s => s.usable && s.label).map(s =>
+  const prices = box('offerPairs', d.scenes.filter(s => s.usable).map(s =>
     jump(s.headline, target(c, 'money'), 'rLink')));
   const intro = box('coverCopy', badges, title, lookup(c), main, ad, prices, stats, order,
     box('firstChecks', c.rights.tone === 'attention' ? [risks, price] : [price, risks]),
@@ -80,7 +79,7 @@ function overview(c, d, rows) {
       fact('可能推翻判断的证据', d.conclusion),
       link(c, 'review', '核对意见与证据缺口')), block('下一步核实', list(d.samples.slice(0, 3)),
       d.samples.length === 0 && para('先核实销售规格与包装，再按本款问题向供应商确认。'), link(c, 'sample', '查看实物、报价与拿样事项'))),
-      box('rRail', h3('本款规格'), para(c.variant), X.copy('规格', c.variant),
+      box('rRail', h3('本款规格'), para(c.title), X.copy('规格', c.title),
         c.long !== c.title && fold('原报告中的产品描述', para(c.long)), note(c, 'missing', '待核项目', c.pending.map(r => r.label).join('、') || '无待核评分', 'compared'))));
 }
 
@@ -97,10 +96,9 @@ function scoreEntry(c, row, next, active) {
     ...checks, evidence, external('查看原卡', c.origin));
   const why = element('details', 'scoreLine' + (unset ? ' unscored' : ''), summary,
     box('explain', el('p', 'scoreConclusion', row.result),
-      fact('分析依据', row.reasoning || '原报告没有单列这项判断的具体理由。'), fact('评分方法', row.basis),
-      fact('限制与反证', row.caveat), fact('下一步', row.next), outLinks(row.links) || null,
+      fact('分析依据', row.reasoning || '原报告没有单列这项判断的具体理由。'),
       box('rSplit', row.id === 20 && link(c, 'risk', '查看权利初查'),
-        next && link(next, 'why' + row.index, '看下一款的同一项')), more));
+        next && link(next, 'why' + row.id, '看下一款的同一项')), more));
   why.open = active;
   return focus(why, active);
 }
@@ -118,7 +116,7 @@ function scoring(c, d, key, next) {
     const group = d.groups.find(g => g.id === id);
     const heading = box('rSplit', h3(entries[0].group), group && box('groupScore', group.missing > 0 && small(group.missing + ' 分待核'),
       el('b', '', group.score), small(' / ' + group.weight + ' 分')));
-    content.append(box('scoreGroup', heading, entries.map(row => scoreEntry(c, row, next, key === 'why' + row.index))));
+    content.append(box('scoreGroup', heading, entries.map(row => scoreEntry(c, row, next, key === 'why' + row.id))));
   }
   return content;
 }
@@ -143,23 +141,24 @@ function market(c, d, key) {
     block('买家怎么搜', lookup(c), keywordTable || para('未提供逐词竞价明细。'),
       small('采用竞价 ' + c.bid + '。竞价单位为美元，缺报价不按零成本处理。'), link(c, 'why3', '查看建议竞价如何汇总'),
       fact('品牌词流量', d.traffic), d.traffic && link(c, 'why6', '查看购买意图判断')),
-    focus(block('竞争集中在哪', d.competition.map(([label, result, id]) =>
-      note(c, 'why' + id, label, result, 'compared'))), key === 'competition'),
-    block('普通新品能否站稳', para(d.newcomerNote), peers || para('本卡未提供可直接列出的新品样本。'), link(c, 'why12', '核对新品样本与评分依据')));
+    focus(block('竞争集中在哪', d.scores
+      .filter(row => row.groupId === 'market_entry' || row.id === 10 || row.id === 11)
+      .map(row => note(c, 'why' + row.id, row.label, row.result, 'compared'))), key === 'competition'),
+    block('普通新品能否站稳', peers || para('本卡未提供可直接列出的新品样本。'), link(c, 'why12', '核对新品样本与评分依据')));
 }
 function money(c, d, key) {
   const scenes = d.scenes;
   if (!scenes.length) return block('单套成本', para('缺少可展示的费用明细，请查看原始测算。'));
-  const rows = d.costRows.map(({ id, label, bases, values }) => {
-    const name = bases?.length ? fold(label, bases.map(para)) : el('span', '', label);
-    return [focus(name, id && (id === 'procurement' ? 'purchase' : id) === key), ...values];
+  const rows = d.costRows.map(({ id, label, values }) => {
+    const active = (id === 'procurement' ? 'purchase' : id) === key;
+    return [focus(el('span', '', label), active), ...values];
   });
-  const labels = scenes.map((s, i) => s.label || (s.asin || '情景') + (scenes.length > 1 ? ' · ' + (i + 1) : ''));
+  const labels = scenes.map((s) => s.label);
   return box('', c.why && note(c, 'price', '定价提醒', c.why),
-    block('每卖出一套', para('退款后净收入减去单套净成本，得到广告前贡献。贡献除以净收入得到毛利率。各项单独取整，点击费用名查看原始口径。'),
+    block('每卖出一套', para('退款后净收入减去单套净成本，得到广告前贡献。贡献除以净收入得到毛利率。各项单独取整，测算前提见下方说明。'),
       table(['每套 · 美元', ...labels], rows, 'costTable')),
     focus(block('采购预算', fact('30% 毛利线', c.cap !== '—' ? `保留 30% 广告前毛利时，每套裸货上限为 ${c.cap}。当前裸货 ${c.cost}，距上限 ${c.gap}。` : '原卡未提供可核实的采购上限。'),
-      d.checkout && fact(d.checkout.label, [d.checkout.money, d.checkout.quantities, d.checkout.completion].filter(Boolean)),
+      fact(d.checkout.label, [d.checkout.money, d.checkout.quantities, d.checkout.completion].filter(Boolean)),
       link(c, 'sample', '看报价与结算截图')), key === 'cap'),
     block('包装、物流与测算前提', list([...new Set(scenes.flatMap(s => s.notes))])));
 }
@@ -168,16 +167,13 @@ function sample(c, d, key) {
   const order = d.checkout;
   return box('', d.rights.trademark && block('下单前预警', para(d.rights.trademark)),
     focus(block('核对商品与结算截图', picturePair(c, d, false), fact('目标规格', c.title),
-      c.variant !== c.title && fact('参照变体', c.variant),
-    order ? [
       fact('核心配置', d.core), fact('实物依据', order.coreEvidence),
       fact(order.label, [order.difference, order.basis].filter(Boolean)),
       fact('不利情形', order.adverse), fact('供货核验', order.sources),
       fact('起订与套数', order.quantities), fact('生效规格', order.sku),
       fact(order.settlementLabel, order.settlement), fact('补件估算', order.completion),
       fact('齐套对照', order.alternative), fact('首批备货', order.money),
-    ] : fact('报价口径', `1688 裸货价 ${c.cost} / 套，${c.order ? '按 ' + c.order + ' 套报价' : '报价数量待核'}，未计国内运费。`),
-    link(c, 'cap', '核对采购预算与单套收支')), ['quote', 'pictures'].includes(key)),
+      link(c, 'cap', '核对采购预算与单套收支')), ['quote', 'pictures'].includes(key)),
     focus(block('拿样时重点确认', list(d.samples) || para('未列出单独的拿样事项。'),
       c.pending.map(row => link(c, 'why' + row.index, row.label + ' · ' + row.w + ' 分待核'))), key === 'questions'));
 }
@@ -208,7 +204,7 @@ function evidence(c, d, key) {
       const node = fold(`证据 ${r.n}　${title || '补充记录'}　${r.date || '时间待核'}`,
         fact('来源', r.source || r.id), r.sha && fact('回执 SHA-256', r.sha),
         fact('原文摘录', r.excerpt), r.url && external('查看公开原件', r.url),
-        box('rLine', cited.map(row => link(c, 'why' + row.index, row.label))), external('回到原卡', c.origin));
+        box('rLine', cited.map(row => link(c, 'why' + row.id, row.label))), external('回到原卡', c.origin));
       node.open = key === 'e' + r.n;
       return focus(node, node.open);
     }));

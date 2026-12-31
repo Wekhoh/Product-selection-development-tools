@@ -2,6 +2,7 @@ import { nonemptyStr as text } from '../src/utils/objects.mjs';
 import { BUSINESS_THRESHOLDS as policy } from '../src/business-thresholds.mjs';
 import { digest } from './receipts.mjs';
 import { isRepresentative, listingFields, familyRow } from './domestic-us.mjs';
+import { listingAge } from './prices.mjs';
 
 // Owner blueprint, 新旧候选小批比较 and 什么时候补充候选, amended 2026-12-29.
 const perSide = 5,
@@ -123,10 +124,11 @@ export function semantics(row) {
 export function classification(rows, cache) {
   const unseen = new Map();
   for (const row of rows) {
-    const { key, input } = semantics(row);
-    if (!cache[key] || ['prepared', 'needed'].includes(cache[key].status)) unseen.set(key, input);
+    const entry = semantics(row);
+    const cached = cache[entry.key];
+    if (!cached || ['prepared', 'needed'].includes(cached.status)) unseen.set(entry.key, entry);
   }
-  return [...unseen].map(([key, input]) => ({ key, input }));
+  return [...unseen.values()];
 }
 
 export function purchase(row) {
@@ -229,14 +231,15 @@ function order(a, b) {
 
 export function opportunities(list, { batch, onlyNew, permit = () => true, prefer, slots }) {
   const byUnit = new Map();
-  const reserved = new Set(Object.values(list.items)
-    .filter((item) => ['preview', 'registered'].includes(item.status)).map((item) => item.key));
-  for (const item of Object.values(list.items)) {
+  const items = Object.values(list.items);
+  const reserved = new Set(items.filter(item => ['preview', 'registered'].includes(item.status)).map(item => item.key));
+  for (const item of items) {
     const { key, row, status, sources, fingerprint, day, relation, display, previous, change } = item;
     const group = list.groups[key];
-    if (reserved.has(key) || item.hold || item.exclusion || !purchase(row) || !permit(row) ||
-        (onlyNew && (group.first !== batch || item.first !== batch)) || !['waiting', 'active'].includes(status) ||
-        (group.closed && !(economicStop(group.closed) && (change || (relation?.remedy && relation.reason))))) continue;
+    if (reserved.has(key) || item.hold || item.exclusion || !['waiting', 'active'].includes(status) ||
+        (onlyNew && (group.first !== batch || item.first !== batch)) ||
+        (group.closed && !(economicStop(group.closed) && (change || (relation?.remedy && relation.reason)))) ||
+        !purchase(row) || !permit(row)) continue;
     const last = item.last ?? (group.last?.asin === row.asin ? group.last : undefined);
     const entry = { ...group, key, row, status, sources, fingerprint, day, relation, display, previous, change,
       preferred: prefer?.(row) === true, last, recommended: group.recommended && group.last?.asin === row.asin };
@@ -245,10 +248,7 @@ export function opportunities(list, { batch, onlyNew, permit = () => true, prefe
       if (last.skipped && entry.unchanged && (!slots || last.slots === slots)) continue;
     }
     // Unresolved siblings rotate for comparison but cannot inflate reserve.
-    const seat = relation?.unit ? key : family(item);
-    const prior = byUnit.get(seat);
-    if (!prior || status === 'active' || (prior.status !== 'active' && representative(entry, prior) < 0))
-      byUnit.set(seat, entry);
+    keepRepresentative(byUnit, relation?.unit ? key : family(item), entry);
   }
   return [...byUnit.values()];
 }
@@ -258,9 +258,16 @@ function representative(a, b) {
     Number(!!a.unchanged) - Number(!!b.unchanged) || (a.last?.turn ?? 0) - (b.last?.turn ?? 0) || order(a, b);
 }
 
+function keepRepresentative(seats, key, item) {
+  const other = seats.get(key);
+  if (!other || item.status === 'active' || (other.status !== 'active' && representative(item, other) < 0))
+    seats.set(key, item);
+}
+
 // A multi-route observation has one seat. Reassign it if doing so lets a
 // different opportunity represent a route that has no other candidate.
-function newSide(fresh) {
+function newSide(fresh, limit) {
+  if (!limit) return [];
   const turns = (a, b) => (a.shown ?? 0) - (b.shown ?? 0);
   fresh.sort((a, b) => turns(a, b) || Number(b.preferred) - Number(a.preferred) || order(a, b));
   const seats = new Map();
@@ -281,14 +288,16 @@ function newSide(fresh) {
   }
   const represented = routes.map((r) => seats.get(r)).filter(Boolean);
   represented.sort((a, b) => Number(b.preferred) - Number(a.preferred));
-  return [...new Set([...represented, ...fresh])].sort(turns);
+  // Outside the sorted prefix only a route representative can move ahead.
+  return [...new Set([...represented, ...fresh.slice(0, limit)])].sort(turns).slice(0, limit);
 }
 
 const visibleFields = [...listingFields.filter((k) => !['sellerId', 'sellerName', 'imageUrl', 'nodeIdPath'].includes(k)),
   'variant', 'kit', 'itemDimensions', 'material', 'amzUnit', 'amzUnitDate', 'clearance'];
 
 function visibleRow(row) {
-  const fields = Object.fromEntries(visibleFields.filter((k) => row[k] != null).map((k) => [k, row[k]]));
+  const fields = {};
+  for (const key of visibleFields) if (row[key] != null) fields[key] = row[key];
   if (row.conversion) fields.conversion = { share: row.conversion.share, period: row.conversion.period };
   return fields;
 }
@@ -297,12 +306,13 @@ function basis(item) {
   return digest([item.fingerprint, visibleRow(item.row), item.relation?.unit, item.change?.ref?.hash]);
 }
 
-// Operator-facing rows omit route, ranking hints and receipt identifiers.
-// Preserve the exact references in the comparison event instead.
+// Show the observed date and its evidence without suggesting a route ranking.
 export function slate(choices) {
-  return choices.map(({ row, day, relation, related, previous, change }) => ({
-    row: visibleRow(row), day, need: relation?.opportunity, unit: relation?.unit, related,
-    previous: previous && { reason: previous.reason, resumeWhen: previous.resumeWhen },
+  return choices.map(({ row, day, sources, relation, related, previous, change }) => ({
+    row: visibleRow(row), day, listingAgeDays: listingAge(row, day),
+    receipts: sources.filter(s => s.ref?.day === day).map(s => s.ref.id),
+    need: relation?.opportunity, unit: relation?.unit, related,
+    previous: previous && { id: previous.id, reason: previous.reason, resumeWhen: previous.resumeWhen },
     change: change && { kind: change.kind, reason: change.reason },
   }));
 }
@@ -312,6 +322,8 @@ export function slate(choices) {
 function oldSide(ordered, limit) {
   const directions = new Map();
   for (const item of ordered) {
+    // Each direction gets one turn before a second page can be chosen.
+    if (directions.size === limit) break;
     const source = item.sources.findLast((s) => s.ref.tool === 'asin_list') ?? item.sources.at(-1);
     const term = source.keyword ?? item.row.keyword;
     const direction = text(term) ? term.trim().toLowerCase() : (source.ref.request ?? source.page);
@@ -334,18 +346,14 @@ function oldSide(ordered, limit) {
 
 export function shortlist(list, scope, available = opportunities(list, scope)) {
   const families = new Map();
-  for (const item of available) {
-    if (item.status !== 'waiting') continue;
-    const prior = families.get(family(item));
-    if (!prior || representative(item, prior) < 0) families.set(family(item), item);
-  }
+  for (const item of available) if (item.status === 'waiting') keepRepresentative(families, family(item), item);
   const waiting = [...families.values()];
   const fresh = [];
-  const old = waiting.filter((item) => item.first !== scope.batch && item.recommended).sort(order).slice(0, priority);
-  for (const item of old) item.priority = true;
+  const preferred = waiting.filter((item) => item.first !== scope.batch && item.recommended).sort(order).slice(0, priority);
+  const old = [...preferred];
   const unseen = [], repeats = [], recent = [];
   for (const item of waiting) {
-    if (item.priority) continue;
+    if (preferred.includes(item)) continue;
     if (!item.unchanged) unseen.push(item);
     else (item.turn === list.turn ? recent : repeats).push(item);
   }
@@ -353,13 +361,14 @@ export function shortlist(list, scope, available = opportunities(list, scope)) {
   for (const candidates of [unseen, repeats, recent]) {
     const slots = 2 * perSide - fresh.length - old.length;
     if (!slots) break;
-    const newer = newSide(candidates.filter((r) => r.first === scope.batch));
+    const newer = candidates.filter((r) => r.first === scope.batch);
     const older = candidates.filter((r) => r.first !== scope.batch).sort(order);
     const freshSlots = Math.min(slots, Math.max(0, perSide - fresh.length, slots - older.length));
-    fresh.push(...newer.slice(0, freshSlots));
+    fresh.push(...newSide(newer, freshSlots));
     old.push(...oldSide(older, 2 * perSide - fresh.length - old.length));
   }
-  const shown = [...fresh, ...old];
+  // Priority and related evidence belong to this slate, not to the reusable reserve.
+  const shown = [...fresh, ...old].map(item => preferred.includes(item) ? { ...item, priority: true } : { ...item });
   const byFamily = new Map(shown.map((item) => [family(item), item]));
   for (const other of Object.values(list.items)) {
     const item = byFamily.get(family(other));
@@ -371,8 +380,8 @@ export function shortlist(list, scope, available = opportunities(list, scope)) {
   return shown;
 }
 
-export function compare(list, scope, { shown, selected, backup = [], at, slots, reason, distinct = {} }) {
-  const snapshot = shortlist(list, { ...scope, slots });
+export function compare(list, scope, { shown, selected, backup = [], at, slots, reason, distinct = {} },
+  snapshot = shortlist(list, { ...scope, slots })) {
   if (
     !text(reason) ||
     !Number.isFinite(at) ||
@@ -426,6 +435,7 @@ export function reserve({
   target,
   registered = [],
   previews = [],
+  reserved = 0,
   opportunities,
   firstDone,
   started = firstDone,
@@ -438,10 +448,11 @@ export function reserve({
 }) {
   const credited = new Set([...registered, ...previews]);
   const remaining = Math.max(0, target - credited.size);
+  const openings = Math.max(0, remaining - reserved);
   const active = new Set(opportunities.map((row) => row.key).filter((key) => !credited.has(key)));
   const available = active.size;
   const shortage = available < 2 * remaining;
-  const discovery = !stopped && remaining > 0 && (shortage || onlyNew || !!started);
+  const discovery = !stopped && remaining > 0 && ((openings > 0 && shortage) || onlyNew || !!started);
   const next = { ...refill };
   // A smaller R or a restored preview can move the threshold without having
   // discovered or exhausted any opportunity. Neither buys another round.
@@ -455,10 +466,11 @@ export function reserve({
   }
   return {
     remaining,
+    openings,
     available,
     discovery,
     refill: next,
-    canRefill: discovery && firstDone && shortage && !next.used,
-    optional: discovery && available < 4 * remaining,
+    canRefill: discovery && openings > 0 && firstDone && shortage && !next.used,
+    optional: discovery && openings > 0 && available < 4 * remaining,
   };
 }

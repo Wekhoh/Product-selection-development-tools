@@ -1,5 +1,5 @@
-import { J, X, metricSort, photo } from './common.js';
-import { element, box, link, metrics, comparisonFields, comparisonTable, target, value, note, stat, select, pickGroup, picture, lookup } from './ui.js';
+import { J, X, known, metricSort, photo } from './common.js';
+import { element, box, link, metrics, target, value, note, stat, select, pickGroup, picture, lookup } from './ui.js';
 
 const { el, jump, btn } = J;
 const views = [
@@ -19,16 +19,15 @@ function quickLook(c, rows, ctx) {
   const { state: s } = ctx;
   const selected = rows.filter(item => s.selected.includes(item.uid));
   const scoped = selected.length > 1 && selected.includes(c);
-  const figures = [{ src: c.img, label: c.photoCaption }, c.factory].filter(Boolean);
+  const figures = [{ src: c.img, label: c.photoCaption }, c.factory];
   const image = picture(figures, 0, 'peekPhoto');
   image.append(el('small', '', c.photoCaption));
   const info = box('peekInfo', link(c, 'summary', c.title, 'peekTitle'),
     pickGroup(scoped ? selected : rows, c, row => '#focus' + row.n, scoped ? '已选 ' : ''));
-  const actions = box('peekActions', c.factory ? picture(figures, 1, 'miniQuote') : el('small', '', '缺采购截图'),
+  const actions = box('peekActions', picture(figures, 1, 'miniQuote'),
     link(c, 'summary', '商品详情', 'rPrimary'));
   const panel = element('aside', 'rPeek', info, lookup(c), image,
-    box('rStats', stat(c, 'price', '美亚参考价'), stat(c, 'cost', c.estimated ? '裸货 · ' + c.estimateLabel : '裸货价'), stat(c, 'scored', '当前得分')),
-    c.orderAlert && link(c, 'sample', c.orderAlert, 'grade yellow'),
+    box('rStats', stat(c, 'price', '美亚参考价'), stat(c, 'cost', c.estimateLabel ? '裸货 · ' + c.estimateLabel : '裸货价'), stat(c, 'scored', '当前得分')),
     c.why && note(c, 'price', c.basis, c.why), note(c, 'risk', '专利与商标 · ' + c.rights.status, c.rights.summary, c.rights.tone),
     box('peekTools', link(c, 'missing', `${c.pending.length} 项待核`)), actions);
   panel.setAttribute('aria-label', '商品预览');
@@ -42,7 +41,7 @@ function field(c, key) {
   }
   const a = jump(value(c, key), target(c, metrics[key][1]), 'rMetric ' + key);
   if (key === 'pre') a.append(el('small', '', '广告后 ' + c.post));
-  if (key === 'cost' && c.estimated) a.append(el('small', '', c.estimateLabel));
+  if (key === 'cost' && c.estimateLabel) a.append(el('small', '', c.estimateLabel));
   if (key === 'scored') a.append(el('small', '', c.pending.length ? `${c.pending.length} 项待核` : '已全部评分'));
   if (key === 'rights') a.title = c.rights.summary;
   return a;
@@ -103,7 +102,7 @@ export function board(ctx, current, rows) {
     input.onchange = () => choose(c);
     const open = jump('', target(c), 'rowHeading');
     open.title = c.title;
-    open.append(el('strong', '', c.title), el('small', '', c.en || c.variant));
+    open.append(el('strong', '', c.title), el('small', '', c.en || c.title));
     if (c.tags) open.prepend(el('span', c.rights.flagged ? 'riskText' : 'gradeText', c.tags));
     const thumb = btn('thumb', '', () => {
       s.preview = true;
@@ -124,13 +123,16 @@ export function board(ctx, current, rows) {
   return box('rWrap boardPage', box('boardHeading', title, actions), layout);
 }
 
+function sampleSales(c) {
+  if (!known(c.demand)) return '—';
+  return '小类 ' + c.demand + ' 件' + (known(c.days) ? ' / ' + c.days + ' 天' : ' · 周期待核');
+}
+
 export function pair(ctx, initial) {
   const { cards, state: s, redraw, choose } = ctx;
   const selected = cards.filter(c => s.selected.includes(c.uid));
   const first = selected.find(c => c.uid === s.base) ?? (selected.includes(initial) ? initial : selected[0]);
-  if (s.base !== first.uid) {
-    s.base = first.uid;
-  }
+  s.base = first.uid;
   const order = [first, ...selected.filter(c => c !== first)];
   const toggle = btn('rSecondary', s.diff ? '显示全部项目' : '只看差异', () => { s.diff = !s.diff; redraw(); });
   const heading = box('boardHeading', box('rRow', el('h1', '', '并排对比'), el('span', 'rMuted', `已选 ${order.length} 款`)),
@@ -142,18 +144,37 @@ export function pair(ctx, initial) {
     return element('th', '', box('pairTop', anchor, remove),
       box('pairProduct', photo(c), link(c, 'summary', c.title)));
   };
-  const matrix = comparisonTable(order, { diff: s.diff, corner: el('th', '', '指标'), header: cell });
-  const { row } = matrix;
+  const heads = [el('th', '', '指标'), ...order.map(cell)];
+  for (const th of heads) th.scope = 'col';
+  const body = el('tbody');
+  const table = element('table', 'rMatrix', element('thead', '', element('tr', '', heads)), body);
+  let skipped = 0;
+  function row(name, read, section, cls = '', keep = false) {
+    const values = order.map(read);
+    const critical = ['before', 'after', 'risk', 'review', 'sample', 'missing'].includes(section);
+    if (s.diff && !keep && !critical && new Set(values).size === 1 && known(values[0]) && !/待核|未知|未列|未确认/.test(values[0])) {
+      skipped++;
+      return;
+    }
+    const label = el('th', '', name);
+    label.scope = 'row';
+    const cells = order.map((c, i) => element('td', '', jump(values[i] ?? '—', target(c, section), '')));
+    body.append(element('tr', cls, label, cells));
+  }
+  const titles = { take: '广告前每套贡献', earn: '扣广告后每套贡献', bid: '搜索词建议竞价' };
   const keys = ['pre', 'post', 'take', 'earn', 'scored', 'rights', 'demand', 'share', 'bid', 'price', 'cost', 'order', 'cap', 'review'];
-  for (const { key, name, section, read } of comparisonFields(order, keys)) {
-    const tone = section === 'sample' ? 'explanation' : ['pre', 'scored'].includes(key) ? 'important' : '';
-    row(name, read, section, tone, key === 'scored' || key === 'order');
+  for (const key of keys) {
+    const [name, section] = metrics[key];
+    const read = key === 'demand' ? sampleSales : c => value(c, key);
+    const tone = ['pre', 'scored'].includes(key) ? 'important' : '';
+    row(titles[key] || name, read, section, tone, key === 'scored' || key === 'order');
     if (key === 'rights') row('专利与商标依据', c => c.rights.summary, 'risk', 'explanation');
     if (key === 'scored') row('待核分值', c => c.missing == null ? '—' : c.missing + ' 分', 'missing', 'explanation');
-    if (key === 'price') row('定价提醒', 'why', 'price', '', true);
+    if (key === 'price') row('定价提醒', c => c.why, 'price', '', true);
+    if (key === 'cost' && order.some(c => c.checkoutMoney)) row('首批预计', c => c.checkoutMoney, 'sample', 'explanation');
   }
   row('待核评分', c => c.pending.map(p => p.label).join('、') || '无', 'missing');
   return box('rWrap boardPage', heading,
-    el('p', 'rCaption', `首列是对比基准。点击数值可查看对应依据。${s.diff ? '已收起 ' + matrix.skipped + ' 项相同内容，缺失数据与关键风险仍保留。' : ''}`),
-    box('rScroll pairScroll', matrix.table));
+    el('p', 'rCaption', `首列是对比基准。点击数值可查看对应依据。${s.diff ? '已收起 ' + skipped + ' 项相同内容，缺失数据与关键风险仍保留。' : ''}`),
+    box('rScroll pairScroll', table));
 }

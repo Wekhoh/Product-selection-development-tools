@@ -51,16 +51,20 @@ function listedMass(raw) {
   return match ? measuredMass({ value: Number(match[1]), unit: match[2] }, match[1]) : null;
 }
 
+function netWeights(row, ref) {
+  const item = listedMass(row.weight);
+  return item ? [{ ...item, evidence: ref, field: 'weight' }] : [];
+}
+
 export function listingMeasurements(row, ref) {
   const box = dimensionsOf(row.pkgDimensions);
   const mass = listedMass(row.pkgWeight);
-  const items = [row.dimensions, row.itemDimensions].map(dimensionsOf).filter(Boolean);
-  const pkg =
-    box && mass && !items.some((item) => box.volume(1) < item.volume(-1))
-      ? { asin: row.asin, source: 'amazon_listing', cm: box.cm, ...mass, evidence: ref }
-      : null;
-  const item = listedMass(row.weight);
-  return { pkg, itemWeights: item ? [{ ...item, evidence: ref, field: 'weight' }] : [] };
+  const itemWeights = netWeights(row, ref);
+  if (!box || !mass) return { pkg: null, itemWeights };
+  const maximum = box.volume(1);
+  const conflict = [row.dimensions, row.itemDimensions].some(raw => dimensionsOf(raw)?.volume(-1) > maximum);
+  const pkg = conflict ? null : { asin: row.asin, source: 'amazon_listing', cm: box.cm, ...mass, evidence: ref };
+  return { pkg, itemWeights };
 }
 
 // Would the reliable parcel itself print as this net weight in its source
@@ -226,6 +230,7 @@ function retailPackage(db, input, state, refs) {
     rows.filter((row) => row.asin === asin || row.asin === packageAsin).map((row) => ({ row, ref }))
   );
   function selected(record, rows, choice) {
+    const official = usable(record.pkg) && record.pkg;
     const boxes = [];
     const weights = [...record.itemWeights];
     for (const { row, ref } of rows) {
@@ -234,14 +239,15 @@ function retailPackage(db, input, state, refs) {
         refs.set(ref.id, ref);
         return { package: null, mismatch: true };
       }
-      const { pkg, itemWeights } = listingMeasurements(row, ref);
-      if (!usable(record.pkg) || itemWeights.length || choice) refs.set(ref.id, ref);
+      // A complete official parcel still needs the listing's net weight, never its box.
+      const { pkg, itemWeights } = official ? { itemWeights: netWeights(row, ref) } : listingMeasurements(row, ref);
+      if (!official || itemWeights.length || choice) refs.set(ref.id, ref);
       if (usable(pkg)) boxes.push(pkg);
       weights.push(...itemWeights);
     }
-    if (!usable(record.pkg) && new Set(boxes.map((box) => digest([box.cm, box.kg]))).size > 1)
+    const pkg = official || boxes[0] || null;
+    if (boxes.some(box => box.kg !== pkg.kg || box.cm.some((edge, i) => edge !== pkg.cm[i])))
       throw Error('同一子体的包装记录冲突');
-    const pkg = usable(record.pkg) ? record.pkg : boxes[0] ?? null;
     const matched = choice && pkg ? { ...pkg, source: 'matched_peer', matchReason: choice.reason } : pkg;
     return checkWeight(matched, weights);
   }
@@ -273,14 +279,14 @@ export function unitStatus(db, state) {
   if (!state || state.frozen || state.superseded) return;
   if (state.step === 'spec' && !state.reads?.some(r => r.catalog) && (!state.access || listingAllowed(state.access)))
     return { request: unitRequest(state.asin) };
-  if (!state.terms?.catalog || !['pricing', 'sourcing'].includes(state.step)) return state.catalog;
+  if (!['pricing', 'sourcing'].includes(state.step) || (!state.terms?.catalog && !state.terms?.package)) return state.catalog;
   const details = state.catalog ?? { id: state.terms.catalog };
   const refs = new Map();
   try {
     const { package: pkg, weightConflict } = retailPackage(db, { ...state.terms, asin: state.asin }, state, refs);
     if (weightConflict?.displayMatch === false)
       return { ...details, weightConflict, packageEvidence: pkg.evidence, refs: [...refs.values()] };
-    if (pkg) return details;
+    if (pkg) return { ...details, parcel: pkg };
   } catch {
     // A disputed projection cannot block status, corrections or other cases.
     // Costing still requires the original, including every referenced page.
@@ -313,6 +319,17 @@ export function unsupportedFees(input) {
     return '手填配送或入库费用只能用于诊断';
   if (input.sales_window || input.storage_window || input.inbound_window) return '仅支持已核准的 2027 常规期';
   return null;
+}
+
+// Include both sides of a fallback. The day check and the reviewer need
+// the same records even when only one furnished a usable rate.
+export function feeRefs(facts) {
+  return [
+    ...(facts.packageRefs ?? [facts.package?.evidence]),
+    facts.returnEvidence?.source_id, facts.returnEvidence?.missing_leaf_receipt,
+    facts.restriction?.evidence,
+    ...(facts.referral ?? []).map(fee => fee.evidence),
+  ].filter(Boolean);
 }
 
 export function costFacts(db, input, state) {

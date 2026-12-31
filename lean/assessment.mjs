@@ -1,10 +1,10 @@
-import { cost, costFacts, goodsBound } from './cost.mjs';
+import { costFacts, scenarioCost } from './cost.mjs';
 import { profitable, quote, sourcing } from './sourcing.mjs';
 import { score, launches, trafficSource, childTraffic, categoryScope, categorySample, categoryFields } from './score.mjs';
 import { isRepresentative } from './domestic-us.mjs';
 import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
 import { digest, receipt, evidencePages, newcomerQuery } from './receipts.mjs';
-import { researchSources, selectedWords, wordKey, providerFor } from './research-evidence.mjs';
+import { bindsSelection, exposureTool, researchSources, selectedWords, wordKey, providerFor } from './research-evidence.mjs';
 import { observation } from '../src/provider-lookups.mjs';
 import { coverageIssue } from '../src/adapters/mcp-envelope.mjs';
 import { collectCatalogItemNodes, US } from '../src/adapters/sp-api.mjs';
@@ -13,11 +13,19 @@ import { nonemptyStr } from '../src/utils/objects.mjs';
 import { reviewBelongsToChild } from '../src/provider-guards.mjs';
 
 export function profitability(prices, offers, facts, options) {
-  if (!prices.options.length) throw Error('尚无达标售价');
+  return compareQuotes(priceScenarios(prices, facts), offers, options);
+}
+
+function priceScenarios(prices, facts) {
+  return prices.options.map(price => ({ asins: price.asins, estimate: scenarioCost(price, facts) }));
+}
+
+function compareQuotes(prices, offers, options) {
+  if (!prices.length) throw Error('尚无达标售价');
   const evaluated = offers.map((offer) => {
     if (!offer.valid) return offer;
-    const scenarios = prices.options.map((price) => {
-      const result = cost(price.saleUsd, offer.goodsCnyPerSet, facts, price.coupon);
+    const scenarios = prices.map((price) => {
+      const result = price.estimate(offer);
       const objection = offer.selection?.priceConflicts?.find((c) => price.asins?.includes(c.asin));
       // Keep the original price and its economics visible. Never redraw a
       // median after learning that this particular SKU lacks a selling point.
@@ -25,7 +33,7 @@ export function profitability(prices, offers, facts, options) {
     });
     return { ...offer, scenarios };
   });
-  const result = sourcing(evaluated, { ...options, scenarioCount: prices.options.length });
+  const result = sourcing(evaluated, { ...options, scenarioCount: prices.length });
   return { offers: evaluated, ...result };
 }
 
@@ -44,8 +52,8 @@ function quoteInputs(state, answer) {
     const old = supersedes ? saved.find((q) => q.receipt?.sha256 === supersedes) : entries.get(id);
     if (supersedes && old?.selection.offer !== selection.offer) throw Error('报价纠正对象不符');
     if (old && digest([old.selection, old.receipt]) === digest([selection, receipt])) continue;
-    if (old && !nonemptyStr(answer.reason)) throw Error('须注明报价纠正依据');
     const supplement = old && old.receipt?.sha256 !== receipt?.sha256;
+    if (old && (old.selection.grade || supplement) && !nonemptyStr(answer.reason)) throw Error('须注明报价纠正依据');
     if (supplement && (old.rechecked || !receipt?.sha256)) throw Error('同一报价只允许凭新证据补核一次');
     if (old) entries.delete(key(old.selection));
     entries.set(id, { selection, receipt, rechecked: Boolean(old?.rechecked || supplement) });
@@ -54,15 +62,17 @@ function quoteInputs(state, answer) {
 }
 
 // A later visit can add evidence, but cannot erase another page or supplier.
-function combineMaterial(saved, incoming) {
-  if (!incoming || !saved) return incoming ?? saved;
+export function supplyMaterial(state, incoming) {
+  const saved = state.material;
   const merge = (key) =>
     Array.from(
       new Map(
-        [...(saved[key] ?? []), ...(incoming[key] ?? [])].map((ref) => [digest([ref.offer, ref.sha256]), ref])
+        [...(saved?.[key] ?? []), ...(incoming?.[key] ?? []),
+          ...(key === 'results' ? (state.offerPages ?? []).map(p => p.ref).filter(Boolean) : [])]
+          .map(ref => [digest([ref.offer, ref.sha256]), ref])
       ).values()
     );
-  return { target: incoming.target ?? saved.target, results: merge('results'), details: merge('details') };
+  return { target: incoming?.target ?? saved?.target, results: merge('results'), details: merge('details') };
 }
 
 export function investigate(state, answer, ledger, root) {
@@ -78,7 +88,7 @@ export function investigate(state, answer, ledger, root) {
   const base = { facts, window, terms, priceGaps, scenarios: [], supply: null, score: null, review: null, risk: null };
   if (facts.restriction?.status === 'prohibited')
     return { ...base, step: 'closed', outcome: 'prohibited', missing: [] };
-  const pricesClosed = !state.pendingComparison && prices.missing.every((asin) => {
+  const pricesClosed = prices.missing.every((asin) => {
     const row = [prices.target, ...prices.peers].find((price) => price?.asin === asin);
     return (
       (['failed', 'insufficient', 'truncated'].includes(row?.status) ||
@@ -88,16 +98,24 @@ export function investigate(state, answer, ledger, root) {
   });
   // Calculate the physical upper limit without manufacturing a zero-cost offer.
   // One unresolved price, parcel or fee keeps the investigation open.
-  base.bounds = prices.options.map((p) => goodsBound(p.saleUsd, facts, p.coupon));
+  const scenarios = priceScenarios(prices, facts);
+  base.bounds = scenarios.map((p) => p.estimate());
   if (pricesClosed && base.bounds.length && base.bounds.every((b) => b.meetsFloor === false))
     return { ...base, step: 'closed', outcome: 'below_margin_bound', missing: [] };
   const quotes = quoteInputs(state, answer);
+  const material = supplyMaterial(state, answer.material);
   const cache = new Map();
-  const offers = quotes.map(({ selection, receipt }) => quote({ selection, receipt, root, spec, window }, cache));
-  const results = state.offerPages?.map((p) => p.ref).filter(Boolean);
-  const pages = results?.length ? { results } : null;
-  const material = combineMaterial(combineMaterial(state.material, pages), answer.material);
-  const supply = profitability(prices, offers, facts, {
+  const offers = quotes.map(({ selection, receipt }) => {
+    for (const doc of selection.documents ?? [])
+      if (!material.details.some(ref => ref.offer === selection.offer && ref.sha256 === doc.image))
+        throw Error('请引用本款货源的资料原图');
+    const result = quote({ selection, receipt, root, spec, window }, cache);
+    // A rejected judgment must not consume the still-unanswered capture.
+    if (state.mode === 'selection' && result.status === 'pending' && selection.grade &&
+        answer.quotes?.some(q => q.receipt?.sha256 === receipt?.sha256)) throw Error('报价未核实 · ' + result.issue);
+    return result;
+  });
+  const supply = compareQuotes(scenarios, offers, {
     spec,
     pricesClosed,
     exhaustion,
@@ -132,7 +150,6 @@ export function investigate(state, answer, ledger, root) {
   };
   const missing = [gaps[supply.action], ...base.bounds.flatMap((b) => b.missing ?? []),
     ...base.scenarios.flatMap((s) => s.missing ?? [])];
-  if (state.pendingComparison) missing.push('补普通产品词首页，核竞品价与包装');
   for (const item of offers) if (!item.valid && item.issue) missing.push(item.issue);
   return { ...base, step: 'sourcing', missing: [...new Set(missing)], outcome: 'pending' };
 }
@@ -221,75 +238,52 @@ function publicGrades({ rights, access }) {
   };
 }
 
-function feedbackFor(state, ids, read) {
-  const rows = new Map(),
-    pages = [];
+const lowStars = [1, 2, 3];
+const coversLowStars = ({ star }) => star == null ||
+  (Array.isArray(star) && lowStars.every((value) => star.includes(value)));
+
+function feedbackFor(state, ids, { history, find, read, gap }) {
+  const tool = 'asin_review_list';
+  if (!ids?.length) ids = history.filter((r) => r.tool === tool).map((r) => r.id);
+  if (!ids.length) {
+    const matches = find(tool, (p) => p.asin === state.asin && coversLowStars(p));
+    if (matches.length > 1)
+      gap([14, 15, 17, 18, 19], 'ambiguous', '同子体多份评论，须确认首次及补查顺序', { ids: matches });
+    else ids = matches;
+  }
+  const rows = new Map(), pages = [];
   if (ids.length > 2) throw Error('评论只能补一次');
   for (const [index, id] of ids.entries()) {
     if (index && (pages[0].status !== 'incomplete_empty' || id === ids[0])) throw Error('不满足评论补查条件');
-    const { params, body, issue } = read(id, 'asin_review_list');
+    const { params, body, issue } = read(id, tool);
     if (params.asin !== state.asin && !(index && state.target.parent && params.asin === state.target.parent))
       throw Error('评论页不属于目标款');
-    const low = [1, 2, 3];
-    if (params.star != null && (!Array.isArray(params.star) || !low.every((star) => params.star.includes(star))))
-      throw Error('评论未覆盖 1～3 星');
-    const reviews = body.reviews;
-    let hasText = false;
-    for (const [i, r] of (Array.isArray(reviews) ? reviews : []).entries()) {
-      if (!low.includes(r.star) || !nonemptyStr(r.content)) continue;
-      hasText = true;
-      if (
-        !reviewBelongsToChild(r, state.asin, state.target.sku, state.target.parent) ||
-        r.market !== 'US' ||
-        !nonemptyStr(r.reviewId) ||
-        rows.has(r.reviewId) ||
-        (r.date && (!evidenceDay(r.date) || evidenceDay(r.date) > state.asOf))
-      )
+    if (!coversLowStars(params)) throw Error('评论未覆盖 1～3 星');
+    const reviews = Array.isArray(body.reviews) ? body.reviews : null;
+    let status = !reviews ? 'missing' : body.allStarsDone === false ? 'incomplete_empty'
+      : body.allStarsDone === true ? 'empty' : 'unknown_empty';
+    for (const [i, r] of (reviews ?? []).entries()) {
+      const { star, reviewId, date, skus } = r;
+      if (!lowStars.includes(star) || !nonemptyStr(r.content)) continue;
+      status = 'observed';
+      const day = date && evidenceDay(date);
+      if (!reviewBelongsToChild(r, state.asin, state.target.sku, state.target.parent) ||
+          r.market !== 'US' || !nonemptyStr(reviewId) || rows.has(reviewId) || (date && (!day || day > state.asOf)))
         continue;
-      const purchase =
-        r.vine === true
-          ? 'vine'
-          : r.vine !== false
-            ? 'unknown'
-            : r.verified === true
-              ? 'verified'
-              : r.verified === false
-                ? 'direct'
-                : 'unknown';
+      let purchase = 'unknown';
+      if (r.vine === true) purchase = 'vine';
+      else if (r.vine === false && typeof r.verified === 'boolean') purchase = r.verified ? 'verified' : 'direct';
       // Leave usernames, profile links and full review text in the protected original.
-      rows.set(r.reviewId, {
-        id,
-        path: 'reviews[' + i + ']',
-        reviewId: r.reviewId,
-        star: r.star,
-        date: r.date,
-        asin: state.asin,
-        skus: r.skus,
-        purchase,
-      });
+      rows.set(reviewId, { id, path: 'reviews[' + i + ']', reviewId, star, date, asin: state.asin, skus, purchase });
     }
-    const status = issue ?? (!Array.isArray(reviews)
-        ? 'missing'
-        : hasText
-          ? 'observed'
-          : body.allStarsDone === false
-            ? 'incomplete_empty'
-            : body.allStarsDone === true
-              ? 'empty'
-              : 'unknown_empty');
-    pages.push({ id, asin: params.asin, status });
+    pages.push({ id, asin: params.asin, status: issue ?? status });
   }
+  const last = pages.at(-1)?.status ?? 'not_requested';
   return {
     pages,
     rows: [...rows.values()],
     canSupplement: pages.length === 1 && pages[0].status === 'incomplete_empty',
-    status: rows.size
-      ? 'observed'
-      : !pages.length
-        ? 'not_requested'
-        : pages.at(-1).status === 'observed'
-          ? 'unattributed'
-          : pages.at(-1).status,
+    status: rows.size ? 'observed' : last === 'observed' ? 'unattributed' : last,
   };
 }
 
@@ -300,6 +294,7 @@ const fallbackScope = (p, asin) => p.asin === asin && p.listing_search === false
   p.time_type === 'lately' && Number(p.time_value) === limits.monthly_sales_days_basis && p.page_num === 1;
 const exposureScope = (p, asin) => p.asin === asin && p.listing_search === false &&
   p.window_type === 'latelyday' && Number(p.window_value) === limits.monthly_sales_days_basis;
+const selectedExposure = (p, selected) => exposureScope(p, p.asin) && selected.some((row) => row.asin === p.asin);
 const childView = (body, asin) => (!body.asin || body.asin === asin) &&
   ![body.listing_search, body.listingSearch, body.isListingSearch].includes(true);
 const signalsView = (body, asin) => childView(body, asin) && (body.time_type ?? 'lately') === 'lately' &&
@@ -309,52 +304,52 @@ const exposureView = (body, asin) => childView(body, asin) &&
   Number(body.timePieceValue ?? body.window_value ?? limits.monthly_sales_days_basis) === limits.monthly_sales_days_basis;
 const needsFallback = (status) => ['no_snapshot', 'empty', 'zero', 'missing_share'].includes(status);
 
-function trafficFor(asin, answer, sources) {
+function trafficFor(asin, answer, sources, terms) {
   const { pick, gap } = sources;
+  const snapshot = (body) => body.summary?.asins?.find((row) => row.asin === asin);
   const target = (body) => (!body.summary?.asins || (Array.isArray(body.summary.asins) && body.summary.asins.some((r) => r.asin === asin))) &&
     (!body.asins || (Array.isArray(body.asins) && body.asins.includes(asin))) && (!body.asin || body.asin === asin) &&
     (!body.dataRange || body.dataRange === 'LAST_30_DAYS');
   const primary = pick([6], 'keyword_asin_list', (p) => primaryScope(p, asin), answer.reverse, '反查子体或范围',
-    ({ params, body }) => target(body) && body.summary?.asins?.find((r) => r.asin === asin)?.analyzed !== false &&
+    ({ params, body }) => target(body) && snapshot(body)?.analyzed !== false &&
       trafficSource({ asin, traffic: { sellerSprite: { ...params, items: body.items, dataRange: body.dataRange } } }));
-  const traffic = {}, terms = [], entries = [], portions = [];
-  const result = { traffic, terms, entries, portions, status: primary?.issue ?? 'not_requested' };
+  const traffic = {}, entries = [], portions = [];
+  const result = { traffic, entries, portions, status: primary?.issue ?? 'not_requested' };
   if (!primary || primary.issue) {
     if (!primary && sources.own.some((r) => r.tool === 'keyword_asin_list')) result.status = 'scope';
     if (answer.fallback != null) throw Error('未确认同一子体的有效补反查条件');
     return result;
   }
-  const { params, body } = primary;
+  const { body } = primary;
   if (!target(body)) {
     if (answer.reverse != null) throw Error('反查子体或范围不符');
     return { ...result, status: 'scope' };
   }
-  const rows = [], shares = [];
-  const single = params.asins.length === 1;
-  const record = (raw, path, keyword, share) => {
-    if (!Number.isFinite(share) || share <= 0 || share > 1) return;
-    entries.push({ id: raw.ref.id, path, asin, keyword });
-    portions.push({ keyword, share });
-  };
-  const snapshot = body.summary?.asins?.find((row) => row.asin === asin);
-  if (body.dataRange !== 'LAST_30_DAYS' || !Array.isArray(body.items)) result.status = 'missing';
-  else {
-    const items = snapshot?.analyzed === false ? [] : body.items;
-    for (const [i, row] of items.entries()) {
+  // A word can support a bid even without a usable share. Retain its
+  // original coordinates and never renormalize around positive entries.
+  function collect({ params, body, ref }, field) {
+    const seller = field === 'items';
+    if (!Array.isArray(body[field]) || (seller && body.dataRange !== 'LAST_30_DAYS')) return 'missing';
+    const rows = [];
+    if (seller) traffic.sellerSprite = { ...params, dataRange: body.dataRange, items: rows };
+    else traffic.sif = { ...params, top_keywords: rows };
+    if (seller && snapshot(body)?.analyzed === false) return 'no_snapshot';
+    let allZero = true;
+    for (const [i, row] of body[field].entries()) {
       if (!nonemptyStr(row?.keyword)) continue;
-      const child = childTraffic(row, asin, single);
+      const child = seller ? childTraffic(row, asin, params.asins.length === 1)
+        : { share: row.traffic_share, path: 'traffic_share' };
       if (!child) continue;
-      const { share } = child;
-      const path = 'items[' + i + '].' + child.path;
       rows.push(row);
-      terms.push(row.keyword);
-      shares.push(share);
-      record(primary, path, row.keyword, share);
+      terms?.add(row.keyword);
+      if (child.share !== 0) allZero = false;
+      if (!positive(child.share) || child.share > 1) continue;
+      entries.push({ id: ref.id, path: field + '[' + i + '].' + child.path, asin, keyword: row.keyword });
+      portions.push({ keyword: row.keyword, share: child.share });
     }
-    result.status = snapshot?.analyzed === false ? 'no_snapshot' : !rows.length ? 'empty' :
-      shares.every((v) => v === 0) ? 'zero' : entries.length ? 'observed' : 'missing_share';
-    traffic.sellerSprite = { ...params, dataRange: body.dataRange, items: rows };
+    return !rows.length ? 'empty' : allZero ? 'zero' : entries.length ? 'observed' : 'missing_share';
   }
+  result.status = collect(primary, 'items');
   if (result.status !== 'observed') result.status = coverageIssue(body) ?? result.status;
   if (!needsFallback(result.status)) {
     if (answer.fallback != null) throw Error('已有可用结构或未确认补反查条件，不能混用 SIF');
@@ -362,25 +357,15 @@ function trafficFor(asin, answer, sources) {
   }
   const fallback = pick([6], 'market_get_asin_keyword_signals', (p) => fallbackScope(p, asin),
     answer.fallback, 'SIF 反查子体或范围', ({ body }) => signalsView(body, asin) && Array.isArray(body.top_keywords) &&
-      body.top_keywords.some((r) => nonemptyStr(r?.keyword) && priced(r.traffic_share) && r.traffic_share <= 1));
+      body.top_keywords.some((r) => nonemptyStr(r?.keyword) && positive(r.traffic_share) && r.traffic_share <= 1));
   result.fallbackStatus = fallback?.issue ?? 'not_requested';
   if (!fallback) gap([6], 'not_requested', '目标子体缺有效入口结构，授权和额度允许时补一次 SIF 近 30 天反查');
   if (!fallback || fallback.issue) return result;
-  const { params: p, body: b } = fallback;
-  if (!signalsView(b, asin)) {
+  if (!signalsView(fallback.body, asin)) {
     if (answer.fallback != null) throw Error('SIF 反查子体或范围不符');
     return { ...result, fallbackStatus: 'scope' };
   }
-  const top_keywords = [];
-  for (const [i, row] of (Array.isArray(b.top_keywords) ? b.top_keywords : []).entries()) {
-    if (!nonemptyStr(row?.keyword)) continue;
-    top_keywords.push(row);
-    terms.push(row.keyword);
-    record(fallback, 'top_keywords[' + i + '].traffic_share', row.keyword, row.traffic_share);
-  }
-  traffic.sif = { ...p, top_keywords };
-  result.fallbackStatus = !Array.isArray(b.top_keywords) ? 'missing' : !top_keywords.length ? 'empty' :
-    entries.length ? 'observed' : top_keywords.every((r) => r.traffic_share === 0) ? 'zero' : 'missing_share';
+  result.fallbackStatus = collect(fallback, 'top_keywords');
   return result;
 }
 
@@ -403,11 +388,24 @@ function productPages(state, answer, ledger, sources) {
     targets.push({ id: ref.id, path, row });
     if (nonemptyStr(keyword)) terms.add(keyword);
   }
-  const fixed = own.find((r) => r.tool === 'ops_get_listing_traffic_overview' && r.evidence?.sameType)?.evidence;
-  const sameType = answer.sameType ?? fixed?.sameType;
-  const initial = fixed?.typePages ?? (ordinaryPages.length === 1 && sameType ? [ordinaryPages[0].ref.id] : []);
+  // Only a fresh confirmation can reuse the same kit's classification.
+  // The first exposure fixes the choice made before its results were known.
+  const confirms = value => value?.marketComplete === true && value.sameType === undefined &&
+    value.typePages === undefined && value.inherited === undefined;
+  let choice, fixed;
+  for (const { tool, evidence } of own) {
+    if (tool === exposureTool) {
+      if (!confirms(evidence)) choice = evidence?.sameType && evidence;
+      fixed = choice;
+      break;
+    }
+    if (bindsSelection(tool) && evidence?.marketComplete === true && Array.isArray(evidence.sameType)) choice = evidence;
+  }
+  if (!fixed && !confirms(answer)) choice = undefined;
+  const sameType = answer.sameType ?? choice?.sameType;
+  const initial = choice?.typePages ?? (ordinaryPages.length === 1 && sameType ? [ordinaryPages[0].ref.id] : []);
   const typePages = answer.typePages ?? initial;
-  const inherited = answer.inherited ?? fixed?.inherited ?? [];
+  const inherited = answer.inherited ?? choice?.inherited ?? [];
   if (!Array.isArray(typePages) || typePages.length > 3 || new Set(typePages).size !== typePages.length ||
       !typePages.every((id) => state.pages.some((p) => p.id === id))) throw Error('产品词页面不符');
   const same = (a, b) => Array.isArray(a) && Array.isArray(b) &&
@@ -434,7 +432,11 @@ function productPages(state, answer, ledger, sources) {
   const market = { ordinary, supplement, pages, asOf: state.asOf,
     complete: (answer.marketComplete === true || Boolean(fixed)) && ordinary.length > 0 &&
       pages.every((page) => typeof page.hasMore === 'boolean') && Array.isArray(sameType) };
-  const required = pages.some((p) => p.hasMore) ? launches({ market }).supplement : [];
+  // Reuse the ordinary draw until a valid supplement, including an empty
+  // final page, changes the sample or closes an outstanding request.
+  let cohort;
+  const sample = () => cohort ??= launches({ market });
+  const required = pages.some((p) => p.hasMore) ? sample().supplement : [];
   if (Object.keys(answer.supplement ?? {}).some((word) => !required.includes(word)))
     throw Error('已到末页或无需再补同词新品页');
   for (const page of pages) {
@@ -443,37 +445,46 @@ function productPages(state, answer, ledger, sources) {
     const extra = pick([12, 13], 'asin_list', (p) => p.keyword === keyword && newcomerQuery(p, state.asOf),
       answer.supplement?.[keyword], '新品页与普通页');
     if (!extra) continue;
-    const { body, issue, ref } = extra;
+    const { body, issue } = extra;
     page.supplemented = !issue && Array.isArray(body.items) && !body.page?.truncated &&
       (body.page?.cursor == null || Number(body.page.cursor) === 0) &&
       (!body.dataMode || body.dataMode === 'NEAR_30_DAYS');
-    if (page.supplemented) supplement.push(...annotate(body.items, extra));
-    else gap([12, 13], issue ?? 'missing', '新品页已查，未取得有效同口径结果', { keyword });
+    if (page.supplemented) {
+      supplement.push(...annotate(body.items, extra));
+      cohort = undefined;
+    } else gap([12, 13], issue ?? 'missing', '新品页已查，未取得有效同口径结果', { keyword });
   }
-  return { market, terms, targets };
+  return { market, terms, targets, sample };
 }
+
+function requireResearch(state) {
+  if (state.step !== 'research' || !profitable(state)) throw Error('尚未通过盈利调查');
+}
+
+const monthlyMetrics = ['purchaseVolume', 'searchVolume'];
+const trendScope = (keyword, channel) => (p) =>
+  wordKey(p.keyword) === wordKey(keyword) &&
+  (channel === 'MONTH' ? !p.granularity || p.granularity === channel : (p.gprop ?? 'WEB') === channel);
 
 // Reuse the same child attribution, completeness and cohort rules that will
 // score the answer. The request supplies semantic choices, never an amount,
 // a precomputed rank or permission to buy a second page.
 export function checkResearchRead(ledger, state, { tool, provider, params, evidence = {} }, reuseId) {
-  if (state.step !== 'research' || !profitable(state))
-    throw Error('尚未通过盈利调查');
+  requireResearch(state);
   const sources = researchSources(ledger, state, reuseId);
-  const { read, find, history } = sources;
+  const { find, history } = sources;
   const origin = providerFor(tool);
   if (provider && provider !== origin) throw Error('评分请求来源不符');
   const p = observation(origin, tool, params).fields;
   const prior = (match) => find(tool, match).length > 0;
   if (tool === 'asin_review_list') {
     const first = find(tool, (r) => r.asin === state.asin, history);
-    if (p.star != null && (!Array.isArray(p.star) || ![1, 2, 3].every((star) => p.star.includes(star))))
-      throw Error('评论必须覆盖 1～3 星');
+    if (!coversLowStars(p)) throw Error('评论必须覆盖 1～3 星');
     if (!first.length) {
       if (p.asin !== state.asin) throw Error('首次评论须查目标子体');
     } else if (first.length !== 1 || ![state.asin, state.target.parent].includes(p.asin) ||
         history.some((r) => r.tool === tool && !first.includes(r.id) && r.id !== reuseId) ||
-        !feedbackFor(state, first, read).canSupplement) throw Error('评论补查条件或次数不符');
+        !feedbackFor(state, first, sources).canSupplement) throw Error('评论补查条件或次数不符');
     return;
   }
   if (tool === 'category_report_detail') {
@@ -494,26 +505,26 @@ export function checkResearchRead(ledger, state, { tool, provider, params, evide
       throw Error('SIF 补反查缺少同一子体的 30 天有效缺口或已查过');
     return;
   }
-  const { market, terms } = productPages(state, { ...evidence, marketComplete: true }, ledger, sources);
-  if (tool === 'asin_list' || tool === 'ops_get_listing_traffic_overview') {
+  const selection = { marketComplete: Array.isArray(evidence.sameType), ...evidence };
+  const { market, terms, sample } = productPages(state, selection, ledger, sources);
+  if (tool === 'asin_list' || tool === exposureTool) {
     if (!market.complete) throw Error('先选产品类型页并核对同类商品');
-    const cohort = launches({ market });
+    const cohort = sample();
     if (tool === 'asin_list') {
       if (!newcomerQuery(p, state.asOf) || prior((r) => r.keyword === p.keyword && newcomerQuery(r, state.asOf)) ||
           !cohort.supplement.includes(p.keyword)) throw Error('已到末页或无需再补同词新品页');
-    } else if (!exposureScope(p, p.asin) || !cohort.selected.some((row) => row.asin === p.asin) ||
+    } else if (!selectedExposure(p, cohort.selected) ||
         prior((r) => exposureScope(r, p.asin))) throw Error('曝光只查入选新品子体近 30 天一次');
     return;
   }
-  const reverse = trafficFor(state.asin, evidence, sources);
-  for (const keyword of reverse.terms) terms.add(keyword);
+  trafficFor(state.asin, evidence, sources, terms);
   const choices = selectedWords(sources, evidence, terms);
   if (tool === 'keyword_trend' || tool === 'keyword_google_trend') {
     const monthly = tool === 'keyword_trend';
-    const match = (r) => wordKey(r.keyword) === wordKey(choices.mainKeyword) &&
-      (monthly ? !r.granularity || r.granularity === 'MONTH' : (r.gprop ?? 'WEB') === (p.gprop ?? 'WEB'));
-    if (!choices.mainKeyword || !match(p) || (!monthly && !['WEB', 'SHOPPING'].includes(p.gprop ?? 'WEB')) ||
-        (monthly && p.metrics && !['purchaseVolume', 'searchVolume'].every((v) => p.metrics.includes(v))) || prior(match))
+    const channel = monthly ? 'MONTH' : p.gprop ?? 'WEB';
+    const match = trendScope(choices.mainKeyword, channel);
+    if (!choices.mainKeyword || !match(p) || (!monthly && !['WEB', 'SHOPPING'].includes(channel)) ||
+        (monthly && p.metrics && !monthlyMetrics.every((v) => p.metrics.includes(v))) || prior(match))
       throw Error('需求趋势须先选通用主词，同渠道只查一次');
     if (!monthly && !reuseId) {
       const inside = trends({ mainKeyword: choices.mainKeyword }, sources, state.asOf).filter((r) => r.channel === 'MONTH');
@@ -530,16 +541,16 @@ export function checkResearchRead(ledger, state, { tool, provider, params, evide
         new Set(p.keywords.map(wordKey)).size !== p.keywords.length ||
         !p.keywords.every((k) => {
           const row = quoted.find((r) => wordKey(r.keyword) === wordKey(k));
-          if (!row || prior((r) => asksFor(r, k))) return false;
-          if (reuseId) return true;
-          return seller ? !row.supporting_signals : canQuote(row);
+          if (!row) return false;
+          if (reuseId) return !prior((r) => asksFor(r, k));
+          return seller ? row.sellerStatus === 'not_requested' && !row.supporting_signals : canQuote(row);
         })) throw Error('只查预选通用购买词，卖家精灵缺价才补 SIF 固定精准价一次');
     return;
   }
   throw Error('评分请求用途不符');
 }
 
-const priced = (n) => Number.isFinite(n) && n > 0;
+const positive = (n) => Number.isFinite(n) && n > 0;
 const asksFor = (p, keyword) => Array.isArray(p.keywords) && p.keywords.some((v) => wordKey(v) === wordKey(keyword));
 const canQuote = (row) => ['missing', 'empty', 'zero', 'NO_DATA'].includes(row.sellerStatus) &&
   row.sifStatus === 'not_requested';
@@ -561,7 +572,7 @@ function bidRows(answer, sources, asOf, citations) {
     const ids = [supplied ?? []].flat().filter((id) => match(request(id, tool)));
     if (ids.length > 1) throw Error('同一词报价原件不唯一');
     const raw = pick([3], tool, match, ids[0], '购买词报价 ' + keyword, ({ body }) =>
-      rows(body).some((r) => matches(r) && acceptable(r, body) && priced(price(r))));
+      rows(body).some((r) => matches(r) && acceptable(r, body) && positive(price(r))));
     if (!raw || raw.issue) return { status: raw?.issue ?? 'not_requested' };
     const { body, params, ref } = raw;
     const month = body.month;
@@ -577,8 +588,8 @@ function bidRows(answer, sources, asOf, citations) {
     const amount = price(row);
     const path = records + '[' + rows(body).indexOf(row) + '].';
     const refFor = (key) => ({ id: ref.id, keyword, path: path + key });
-    return { status: priced(amount) ? 'observed' : cut ?? (amount === 0 ? 'zero' : 'missing'),
-      price: priced(amount) ? amount : undefined, month, volume: row.searchVolume,
+    return { status: positive(amount) ? 'observed' : cut ?? (amount === 0 ? 'zero' : 'missing'),
+      price: positive(amount) ? amount : undefined, month, volume: row.searchVolume,
       priceRef: refFor(field), volumeRef: refFor('searchVolume') };
   }
   for (const [tool, supplied] of [['keyword_batch_info', bidSnapshot], ['market_assess_keyword_promotion', bidSif]])
@@ -616,43 +627,38 @@ const usableTrend = (d) => d.count > 0 && ['observed', 'zero'].includes(d.status
 function trends(answer, sources, asOf) {
   const result = [];
   const keyword = answer.mainKeyword;
-  if (!keyword && [answer.trend, answer.web, answer.shopping].some((r) => r != null))
+  const requests = { MONTH: answer.trend, WEB: answer.web, SHOPPING: answer.shopping };
+  if (!keyword && Object.values(requests).some((r) => r != null))
     throw Error('先选有出处的需求趋势主词');
   if (!keyword) return result;
-  for (const [supplied, channel] of [
-    [answer.trend, 'MONTH'],
-    [answer.web, 'WEB'],
-    [answer.shopping, 'SHOPPING'],
-  ]) {
+  const from = String(Number(asOf.slice(0, 4)) - 3) + asOf.slice(4);
+  for (const [channel, supplied] of Object.entries(requests)) {
     const monthly = channel === 'MONTH';
-    const verified = (body) => wordKey(body.keyword) === wordKey(keyword) &&
-      (monthly ? body.granularity : body.gprop) === channel;
+    const field = monthly ? 'granularity' : 'gprop';
+    const verified = (body) => wordKey(body.keyword) === wordKey(keyword) && body[field] === channel;
     const raw = sources.pick([5], monthly ? 'keyword_trend' : 'keyword_google_trend',
-      (p) => wordKey(p.keyword) === wordKey(keyword) && (monthly ? !p.granularity || p.granularity === channel : (p.gprop ?? 'WEB') === channel),
-      supplied, '需求趋势词或渠道', ({ body }) => verified(body) && !coverageIssue(body) && body.series);
+      trendScope(keyword, channel), supplied, '需求趋势词或渠道',
+      ({ body }) => verified(body) && !coverageIssue(body) && body.series);
     if (!raw) continue;
     const { body, issue } = raw;
     const id = raw.ref?.id;
     if (supplied && !issue && ((body.keyword && wordKey(body.keyword) !== wordKey(keyword)) ||
-        ((monthly ? body.granularity : body.gprop) && (monthly ? body.granularity : body.gprop) !== channel)))
+        (body[field] && body[field] !== channel)))
       throw Error('需求趋势词或渠道不符');
-    const from = String(Number(asOf.slice(0, 4)) - 3) + asOf.slice(4);
-    for (const metric of monthly ? ['purchaseVolume', 'searchVolume'] : ['interest']) {
-      const series = verified(body) && !issue && Array.isArray(body.series?.[metric]) ? body.series[metric] : [];
-      const points = series.filter(
-        ({ date, value }) =>
-          Number.isFinite(value) &&
-          value >= 0 &&
-          (monthly
-            ? validIsoDate(date + '-01') && date < asOf.slice(0, 7)
-            : validIsoDate(date) && date >= from && date <= asOf)
-      );
+    const valid = verified(body) && !issue;
+    const problem = issue ?? (valid ? coverageIssue(body) : 'scope');
+    const inRange = monthly ? (date) => validIsoDate(date + '-01') && date < asOf.slice(0, 7)
+      : (date) => validIsoDate(date) && date >= from && date <= asOf;
+    for (const metric of monthly ? monthlyMetrics : ['interest']) {
+      const data = body.series?.[metric];
+      const series = valid && Array.isArray(data) ? data : [];
+      const points = series.filter(({ date, value }) => Number.isFinite(value) && value >= 0 && inRange(date));
       const samples = new Map(points.map((p) => [p.date, p.value]));
       const dates = [...samples.keys()].sort();
-      const status = issue ?? (!verified(body) ? 'scope' : coverageIssue(body)) ??
+      const status = problem ??
         (samples.size !== points.length ? 'ambiguous' : samples.size ?
           points.every((p) => p.value === 0) ? 'zero' : 'observed' :
-          Array.isArray(body.series?.[metric]) && !body.series[metric].length ? 'empty' : 'missing');
+          Array.isArray(data) && !data.length ? 'empty' : 'missing');
       const absentMonths = monthly && dates.length > 1 ? monthGaps(series, dates[0], dates.at(-1)) : 0;
       const yoy = monthly
         ? points.map(({ date, value }) => {
@@ -785,30 +791,17 @@ function profitSources(state, index) {
   return (field) => [{ path: path + (scenario.exact?.[field] != null ? 'exact.' : '') + field }, ...common];
 }
 
-function reviewReads(state, supplied, sources) {
-  const tool = 'asin_review_list';
-  const { history, find, read, gap } = sources;
-  if (supplied?.length) return feedbackFor(state, supplied, read);
-  const ids = history.filter((r) => r.tool === tool).map((r) => r.id);
-  if (ids.length) return feedbackFor(state, ids, read);
-  const matching = find(tool, (p) => p.asin === state.asin &&
-    (p.star == null || [1, 2, 3].every((n) => p.star.includes(n))));
-  if (matching.length > 1) gap([14, 15, 17, 18, 19], 'ambiguous', '同子体多份评论，须确认首次及补查顺序', { ids: matching });
-  return feedbackFor(state, matching.length === 1 ? matching : [], read);
-}
-
-function exposures(cohort, supplied, sources) {
-  const tool = 'ops_get_listing_traffic_overview';
+function exposures(selected, supplied, sources) {
   const requested = new Map(), rows = [];
   for (const id of supplied ?? []) {
-    const p = sources.request(id, tool);
-    if (!exposureScope(p, p.asin) || !cohort.selected.some((r) => r.asin === p.asin) || requested.has(p.asin))
+    const p = sources.request(id, exposureTool);
+    if (!selectedExposure(p, selected) || requested.has(p.asin))
       throw Error('曝光必须对应入选的同一新品子体且不重复');
     requested.set(p.asin, id);
   }
-  for (const { asin } of cohort.selected) {
+  for (const { asin } of selected) {
     const valid = (n) => Number.isFinite(n) && n >= 0 && n <= 1;
-    const raw = sources.pick([13], tool, (p) => exposureScope(p, asin), requested.get(asin), '新品子体曝光',
+    const raw = sources.pick([13], exposureTool, (p) => exposureScope(p, asin), requested.get(asin), '新品子体曝光',
       ({ body }) => exposureView(body, asin) && valid(body.overview?.nf?.ratio));
     if (!raw) {
       sources.gap([13], 'not_requested', '入选新品尚缺同一子体近 30 天自然曝光', { asin });
@@ -831,7 +824,7 @@ function researchData(ledger, state, answer) {
   const { asin, asOf, target } = state;
   const sources = researchSources(ledger, state);
   const { pick, gap, refs, researchGaps } = sources;
-  const { market, terms, targets } = productPages(state, answer, ledger, sources);
+  const { market, terms, targets, sample } = productPages(state, answer, ledger, sources);
   const items = Object.keys(categoryFields).map(Number);
   const tool = 'category_report_detail';
   const usable = ({ body }) => categorySample(body, target.nodeIdPath) &&
@@ -844,8 +837,7 @@ function researchData(ledger, state, answer) {
     report?.issue === 'period' ? '类目报告日期不适用，保留来源日' : '已查，类目、样本或统计口径未核实',
     { id: report?.ref.id, ...report?.period });
 
-  const reverse = trafficFor(asin, answer, sources);
-  for (const keyword of reverse.terms) terms.add(keyword);
+  const reverse = trafficFor(asin, answer, sources, terms);
   const words = selectedWords(sources, answer, terms);
   const chosen = { ...answer, ...words };
   const trafficEvidence = trafficDetails(asin, reverse, words.brandKeywords);
@@ -870,7 +862,7 @@ function researchData(ledger, state, answer) {
     gap([5], demand[0].status, '已有趋势记录，缺有效主词序列');
   else if (!answer.judgements?.[5]) gap([5], 'judgement', '已有主词趋势，待判断需求机会');
 
-  const cohort = launches({ market });
+  const cohort = market.complete ? sample() : null;
   if (!market.complete) gap([12, 13], 'not_selected', '待确认普通产品词页面、同类商品和继承旧评价的子体');
   else {
     for (const keyword of cohort.supplement)
@@ -878,23 +870,22 @@ function researchData(ledger, state, answer) {
         gap([12, 13], 'not_requested', '普通页仍有后续且末位销量未排除更优新品，待补同词新品页', { keyword });
     if (cohort.pending.length) gap([12, 13], 'pending', '部分新品身份、估销、评分人数或基准待核', { families: cohort.pending });
   }
-  const exposure = exposures(cohort, answer.exposure, sources);
-  const feedback = reviewReads(state, answer.reviews, sources);
+  const exposure = exposures(cohort?.selected ?? [], answer.exposure, sources);
+  const feedback = feedbackFor(state, answer.reviews, sources);
   return { refs, researchGaps, pending: [...sources.pending], category, reverse, trafficEvidence, words, quotes, bids, remainingRepresentative,
-    demand, feedback, exposure, market, cohort, targets };
+    demand, feedback, exposure, market, sample, targets };
 }
 
 export function researchStatus(ledger, state, evidence = {}) {
-  if (state.step !== 'research' || !profitable(state))
-    throw Error('尚未通过盈利调查');
-  const { researchGaps, pending, trafficEvidence, words, reverse, bids, demand, cohort } = researchData(ledger, state, evidence);
+  requireResearch(state);
+  const { researchGaps, pending, trafficEvidence, words, reverse, bids, demand, sample } = researchData(ledger, state, evidence);
+  const cohort = sample();
   return { researchGaps, pending, trafficEvidence, ...words, entries: reverse.portions, bids, demand,
     cohort: { ...cohort, selected: cohort.selected.map(({ asin, family, origin }) => ({ asin, family, origin })) } };
 }
 
 export function research(state, answer, ledger) {
-  if (state.step !== 'research' || !profitable(state))
-    throw Error('尚未通过盈利调查');
+  requireResearch(state);
   const { asin, asOf, target, facts } = state;
   if (
     !validIsoDate(asOf) ||

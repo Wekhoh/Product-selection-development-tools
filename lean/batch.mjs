@@ -2,10 +2,10 @@ import { nonemptyStr as text } from '../src/utils/objects.mjs';
 import { validIsoDate } from '../src/utils/dates.mjs';
 import { requestKeys } from '../src/provider-lookups.mjs';
 import { realpathSync } from 'node:fs';
-import { accessReady, activeFile, begin, get, localRoot, current, submit } from './progress.mjs';
-import { digest, receipt, ledgerFile, sharedLedger, discoveryTarget, readStatus, settledGap } from './receipts.mjs';
+import { accessReady, activeFile, begin, caseStates, get, localRoot, current, resolveCard, submit, supplyLead } from './progress.mjs';
+import { digest, receipt, ledgerFile, sharedLedger, discoveryTarget, refreshIssue, readResults, settledGap } from './receipts.mjs';
 import { lookup, pauses as sharedPauses } from './locks.mjs';
-import { requestUS, salesWindows, readUS, chooseShops, shopQuestions, termLeads, fbmLeads, monthlyTerms, refreshTarget, usSampling } from './domestic-us.mjs';
+import { requestUS, salesWindows, readUS, shopCandidates, termLeads, fbmLead, refreshTarget, usSampling } from './domestic-us.mjs';
 import { externalPage, externalProducts, externalStart, directions, selectDirections } from './external.mjs';
 import {
   pool,
@@ -26,11 +26,14 @@ import {
   purchase,
 } from './pool.mjs';
 import { unitStatus } from './fees/evidence.mjs';
+import { purchaseGaps } from './comparison.mjs';
+import { listingAge } from './prices.mjs';
 import { spending } from './timing.mjs';
 import { eligible, collect, publish, report, register } from './delivery.mjs';
 import { classify, readDecision, planOffers, receivedOffers } from './luna.mjs';
 import { context, reviewRead } from './review.mjs';
-import { original } from './sourcing.mjs';
+import { original, saveCheckout, verifyCheckoutImages } from './sourcing.mjs';
+import { supplyMaterial } from './assessment.mjs';
 import { checkBrowserBinding, consumePage } from './browser.mjs';
 
 const check = (condition, reason) => {
@@ -66,14 +69,19 @@ export function matchesQuestion(plan, input) {
   const [batch, revision, ...rest] = String(input.question).split('/');
   if (batch !== plan.batch || rest.length || !/^[1-9]\d*$/.test(revision) ||
       Number(revision) >= Number(plan.question?.split('/')[1])) return false;
-  // Procurement consumes a live one-use page binding, so it keeps the
-  // stronger batch check. Only independent, unchanged cards can reply late.
+  // An older batch token is only a routing hint. Recheck each decision,
+  // the actual slate or the exact live lease inside the committing step.
+  if (input.op === 'answers' || input.op === 'reads') return true;
+  if (input.op === 'receive') return plan.pendingRequests?.some(p => p.key && p.key === input.key);
+  if (input.op === 'compare') return !!plan.display && input.display === plan.display;
+  if (input.op === 'release') return !!plan.browser && input.binding === plan.browser.binding;
+  if (['resume', 'reconsider'].includes(input.op)) return text(input.change?.addresses);
+  if (input.op === 'answer' && input.answer?.correct && input.answer?.question) return true;
   const task = plan.tasks.find((t) => t.asin === input.asin);
-  if (!task || plan.browser?.asin === task.asin) return false;
-  if (input.op === 'read') return task.question === input.cardQuestion;
-  if (!task.id) return false;
-  return input.op === 'answer' && !input.answer?.quotes?.length &&
-    task.id === input.answer?.id && task.question === input.answer.question;
+  if (!task) return false;
+  if (input.op === 'answer') return !!task.id && task.id === input.answer?.id && task.question === input.answer.question;
+  return ['read', 'take', 'offerPage', 'prepareOffers', 'receiveOffers', 'wait', 'finish', 'identify'].includes(input.op) &&
+    task.question === input.cardQuestion;
 }
 const requestKey = (request) => digest([request.provider, request.tool, request.params]);
 const originIds = (item, day) => [...new Set(item.sources.filter((s) =>
@@ -87,7 +95,7 @@ const scope = (batch) => ({
   permit: (row) => {
     const member = batch.members[row.asin];
     const item = batch.list.items[row.asin];
-    return !batch.priorInvestigations?.includes(row.asin) && !member?.done && !member?.wait &&
+    return !batch.priorInvestigations?.includes(row.asin) && (member?.reenter || (!member?.done && !member?.wait)) &&
       (item.status !== 'active' || member?.key === item.key) && eligible(batch.rules, row);
   },
 });
@@ -130,22 +138,26 @@ export function rehearsal({ id, asOf, target, slots, started, deadline, rules = 
 
 // A card keeps ledger row IDs, never a copy of connector parameters or a
 // second account of charges. Resolve status again after a restart.
-function cardReads(batch, db, ledger, spOnly = false) {
-  const reads = [];
-  if (batch.final) return reads;
+function cardReads(batch, states, ledger, spOnly = false, focus) {
+  if (batch.final) return { reads: [] };
+  const links = [];
   for (const member of Object.values(batch.members)) {
-    const state = member.id && get(db, member.id);
+    const state = states.get(member.id);
     const entries = [...(member.reads ?? []), ...(state?.reads ?? [])];
     // Count a reused receipt once per case and expose the most recent adoption.
-    for (const entry of new Map(entries.map((r) => [r.id, r])).values()) {
-      const provider = entry.provider ?? ledger.prepare('SELECT provider FROM api_request_ledger WHERE rowid=?')
-        .get(entry.id)?.provider ?? null;
-      if (spOnly && provider !== 'sp_api') continue;
-      const status = readStatus(ledger, entry.id, provider);
-      reads.push({ ...entry, provider, asin: member.row.asin, status, ended: !!member.done });
-    }
+    for (const r of new Map(entries.map(r => [r.id, r])).values())
+      if (!spOnly || (focus && member.id === focus) || !r.provider || r.provider === 'sp_api')
+        links.push({ ...r, asin: member.row.asin, ended: !!member.done });
   }
-  return reads;
+  const records = readResults(ledger, links.map(r => r.id));
+  for (const r of links) {
+    const row = records.get(r.id);
+    r.provider ??= row?.provider ?? null;
+    r.status = row && r.provider === row.provider ? row.status : 'held';
+    if (r.step === 'refresh' && !batch.members[r.asin].id && !r.ended && r.status === 'completed')
+      r.issue = refreshIssue(ledger, r.id, r.asin, batch.asOf);
+  }
+  return { reads: links, records };
 }
 
 // The ledger can commit before the pause event. Look only at this batch's
@@ -182,19 +194,45 @@ function requiredStop(reads, batch, ledger) {
   return first ?? billingStop(batch, ledger);
 }
 
-function inventory(batch, projected) {
-  const previews = [...new Set(projected.cards.map((card) => batch.members[card.asin].key))];
-  const active = Object.entries(batch.members).filter(
-    ([asin, member]) => !member.done && !batch.list.items[asin]?.hold && !batch.list.items[asin]?.exclusion
-  );
-  const inProgress = active.filter(([, member]) => !member.wait && !previews.includes(member.key)).length;
-  const slots = Math.max(0, Math.min(batch.slots, batch.target - previews.length) - inProgress);
+const reviewStep = step => step === 'blind' || step === 'contrast';
+
+// A live case owns one potential delivery place, even when the reviewer
+// works independently or sends it back to a full investigation queue.
+function inventory(batch, { cards, states, records }, ledger, options, db) {
+  const previews = [...new Set(cards.map((card) => batch.members[card.asin].key))];
+  const active = [], waiting = [], returned = [];
+  let reviewing = 0;
+  for (const [asin, member] of Object.entries(batch.members)) {
+    const item = batch.list.items[asin];
+    if (member.done || item?.hold || item?.exclusion || previews.includes(member.key)) continue;
+    if (member.wait) {
+      if (!member.reenter) waiting.push({ asin, id: member.id, reason: member.wait, resumeWhen: member.resumeWhen });
+      continue;
+    }
+    const card = member.id && previews.length < batch.target && !options.stopped &&
+      resolveCard((states ??= caseStates(db, batch)).get(member.id), ledger, records);
+    if (reviewStep(card?.step)) reviewing++;
+    else if (member.returned || item?.status === 'preview' || card?.step === 'disputed') {
+      returned.push([asin, member, card]);
+      continue;
+    }
+    active.push([asin, member, card]);
+  }
+  returned.sort((a, b) => (a[1].returned ?? Infinity) - (b[1].returned ?? Infinity));
+  const reserved = active.length + returned.length;
+  active.push(...returned.splice(0, Math.max(0, batch.slots - active.length + reviewing)));
+  const queued = returned.map(([asin]) => asin);
+  const investigating = active.length - reviewing;
+  const slots = Math.max(0, Math.min(batch.slots - investigating, batch.target - previews.length - reserved));
   const available = opportunities(batch.list, { ...scope(batch), slots });
-  return { previews, active, slots, available };
+  const supply = reserve({ target: batch.target, previews, opportunities: available, reserved,
+    refill: batch.refill, onlyNew: batch.rules.onlyNew, ...options });
+  return { active, slots, available, waiting, queued, supply: { ...supply, investigating, reviewing } };
 }
 
-export function schedule(batch, db, at, projected, pauses = [], reads = [], ledger) {
+export function schedule(batch, db, at, projected, pauses = [], ledger, transition) {
   if (batch.final) return { action: 'registered', result: batch.final };
+  const { reads, records } = projected.states ? cardReads(batch, projected.states, ledger) : { reads: [] };
   const due = initial.filter((name) => unstarted(batch.first[name]));
   const locations = [];
   for (const route of [4, 5]) {
@@ -216,9 +254,8 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
       if (plan.needsChoice && ready) locations.push({ route, op: 'screen' });
     }
   }
-  const { active, previews, slots, available } = inventory(batch, projected);
   const tasks = [];
-  const pendingRequests = [...batch.attempts, ...reads].filter((item) =>
+  const pendingRequests = [...batch.attempts, ...new Map(reads.map(r => [r.id, r])).values()].filter((item) =>
     ['held', 'requested'].includes(item.status));
   const assistance = [];
   if (ledger && batch.decisions) {
@@ -234,16 +271,12 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
   }
   const failure = requiredStop(reads, batch, ledger);
   const paused = pauses.length || batch.pause || failure;
-  const supply = reserve({
-    target: batch.target,
-    previews,
-    opportunities: available,
-    refill: batch.refill,
+  const { active, slots, available, waiting, queued, supply } = inventory(batch, { ...projected, records }, ledger, {
+    ...transition,
     started: batch.attempts.length > 0 || due.length < initial.length,
-    onlyNew: batch.rules.onlyNew,
     stopped: paused || batch.exhausted || at >= batch.deadline || batch.closeReason,
     firstDone: !due.length && !locations.length && !pendingRequests.length,
-  });
+  }, db);
   const first = supply.discovery ? due : [];
   const result = {
     mode: batch.mode,
@@ -255,7 +288,8 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
     rules: batch.rules,
     remainingMs: Math.max(0, batch.deadline - at),
     registered: 0,
-    previews: previews.length,
+    previews: batch.target - supply.remaining,
+    queued,
     first,
     coverage: batch.first,
     locations,
@@ -275,22 +309,23 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
   };
   if (!supply.remaining || at >= batch.deadline || batch.closeReason)
     return { ...result, action: pendingRequests.length || batch.browser ? 'settle' : 'report' };
-  for (const [asin, member] of active) {
-    const card = member.id && get(db, member.id, ledger);
-    if (previews.includes(member.key) || member.wait) continue;
-    const refresh = !card && !originIds(batch.list.items[asin], batch.asOf).length &&
-      !reads.some((r) => r.asin === asin && r.step === 'refresh' && r.status === 'completed');
+  for (const [asin, member, card] of active) {
+    const needsOrigin = !card && !originIds(batch.list.items[asin], batch.asOf).length;
+    const fresh = needsOrigin && reads.findLast(r => r.asin === asin && r.step === 'refresh');
+    const refresh = needsOrigin && fresh?.status !== 'completed';
     const step = card?.step ?? (refresh ? 'refresh' : 'identify');
     const catalog = unitStatus(ledger, card);
+    const needsParcel = catalog?.weightConflict || (step === 'sourcing' && !catalog?.parcel);
     tasks.push({
       asin,
       step,
       ...(['spec', 'sourcing'].includes(step) && { title: card.target.title, sku: card.target.sku }),
       catalog,
-      canTake: step === 'sourcing' && accessReady(card) && !catalog?.weightConflict && !batch.browser,
+      canTake: step === 'sourcing' && accessReady(card) && !needsParcel && !batch.browser,
       access: card?.access?.status,
-      question: card ? current(card).question : refresh ? refreshKey(batch, member) : question(batch),
-      request: refresh ? refreshTarget(asin) : undefined,
+      question: card ? current(card).question : refreshKey(batch, member),
+      request: refresh && (!fresh || fresh.status === 'not_sent') ? refreshTarget(asin) : undefined,
+      ...(fresh && { refresh: fresh }),
       id: member.id,
       last: member.last,
       missing: projected.pending.find((p) => p.id === member.id)?.reason ?? card?.missing,
@@ -302,17 +337,23 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
       change: member.change,
       evidence: member.sources,
       spec: card?.spec,
-      next: card && !accessReady(card) ? (card.access?.status === 'prohibited' ? 'stop_prohibited' : 'check_access') :
-        catalog?.weightConflict ? 'check_package' : card?.supply?.action,
+      next: fresh?.issue ? 'check_refresh' :
+        card && !accessReady(card) ? (card.access?.status === 'prohibited' ? 'stop_prohibited' : 'check_access') :
+        needsParcel ? 'check_package' : card?.supply?.action ??
+          (step === 'sourcing' && !supplyLead(card) ? 'check_offer' : undefined),
       offerPages: card?.offerPages?.map(({ key, rows }) => ({
         key, seen: rows.length, loaded: rows.filter((r) => r.loaded === true).length,
         unknown: rows.filter((r) => r.loaded == null).length,
         sent: rows.filter((r) => r.sent).length, inspected: rows.filter((r) => r.inspected).length,
       })),
       priceGaps: card?.prices?.missing,
+      captures: step === 'sourcing' ? card.quoteInputs?.filter(q => !q.selection.grade)
+        .map(({ selection, receipt }) => ({ offer: selection.offer, lines: selection.lines, receipt })) : undefined,
+      selected: card?.prices?.peers.map(p => p.asin),
+      purchaseGaps: step === 'pricing' ? purchaseGaps(card) : undefined,
     });
   }
-  const rank = (t) => (['blind', 'contrast'].includes(t.step) ? 0 : 1);
+  const rank = t => reviewStep(t.step) ? 0 : batch.members[t.asin].returned ? 1 : 2;
   tasks.sort((a, c) => rank(a) - rank(c) || a.last - c.last);
   const choices = slots > 0 ? shortlist(batch.list, scope(batch), available) : [];
   let action = 'blocked';
@@ -325,36 +366,26 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
   else if (supply.optional && batch.refill.used && batch.attempts.filter((t) =>
     t.request.route === 1 && t.request.round === batch.refill.round).length < usSampling.refill) action = 'discover';
   else result.reason = '当前无可接手机会，请核对剩余方向。计划确已用尽时提交 exhausted 并注明原因';
-  const waiting = active
-    .filter(([, member]) => member.wait)
-    .map(([asin, member]) => ({ asin, id: member.id, reason: member.wait, resumeWhen: member.resumeWhen }));
   const deferred = Object.values(batch.list.items)
     .filter((item) => item.previous && reconsiderable(batch.list, item) &&
       !batch.members[item.row.asin] && !item.hold && !item.exclusion && !batch.rules.onlyNew)
     .map((item) => ({ asin: item.row.asin, status: item.status, ...item.previous,
       update: item.update?.batch === batch.id ? item.update : undefined }));
-  const display = choices.length ? digest([result.question, slate(choices)]) : undefined;
+  const display = choices.length ? digest([batch.id, slots, slate(choices)]) : undefined;
   return { ...result, action, choices, slots, waiting, deferred, display };
 }
 
-function saveOffers(db, id, pages) {
-  db.prepare("UPDATE cases SET state=json_set(state,'$.offerPages',json(?)) WHERE id=?")
-    .run(JSON.stringify(pages), id);
-}
-
-// No persistent browser credentials. A fresh inspection of the controlled tab
-// creates a one-question binding. Releasing the window makes old captures stale.
-function take(batch, state, binding, location) {
-  check(state?.step === 'sourcing' && accessReady(state) && !batch.browser, '采购窗口占用或未到采购步骤');
-  if (batch.mode === 'selection') consumePage(binding, question(batch));
+// A page proof is single-use. A sealed receipt survives release.
+function take(batch, state, { binding, question: issued, position }, page, at) {
+  if (batch.mode === 'selection') consumePage(binding, issued);
   check(
     binding?.loggedIn === true && text(binding.targetId) && /^t[1-9]\d*$/.test(binding.tabId) && text(binding.offer),
     '缺当前采购页绑定'
   );
   const pages = state.offerPages ?? [];
-  const hits = pages.filter((p) => !location.page || p.key === location.page)
+  const hits = pages.filter((p) => !page || p.key === page)
     .flatMap((p) => p.rows.filter((r) => r.offer === binding.offer &&
-      (location.position == null || r.position === location.position)).map((row) => ({ page: p.key, row })));
+      (position == null || r.position === position)).map((row) => ({ page: p.key, row })));
   if (batch.mode === 'selection' || pages.length)
     check(hits.length === 1, '须先登记货源，重复货号须指定原页与位置');
   const selected = hits[0];
@@ -367,39 +398,64 @@ function take(batch, state, binding, location) {
     page: selected?.page,
     position: selected?.row.position,
     offer: binding.offer,
+    startedAt: new Date(at).toISOString(),
     actor: context(),
     tabId: binding.tabId,
     targetId: binding.targetId,
-    binding: digest([question(batch), current(state).question, binding.tabId, binding.targetId, binding.offer]),
+    binding: digest([question(batch), current(state).question, context(), selected?.page, selected?.row.position,
+      binding.tabId, binding.targetId, binding.offer]),
   };
 }
 
-function checkWindow(batch, state, answer, root, page) {
-  const fresh = (answer.quotes ?? []).filter(
-    (q) =>
-      !state.quoteInputs?.some(
-        (saved) => saved.receipt?.sha256 === q.receipt?.sha256 && saved.selection.offer === q.selection.offer
-      )
-  );
-  if (!fresh.length) return;
+function bindQuotes(batch, state, { answer, binding: page, question: issued }, root, at) {
+  const { capture, selection, ...rest } = answer;
+  if (!capture && !answer.quotes?.length) return answer;
+  if (!capture && answer.quotes.every(q => q.capture)) {
+    check(!answer.window && !answer.material, '判定已存结算时须沿用原图与观察窗口');
+    const cache = new Map();
+    const quotes = answer.quotes.map(q => {
+      const saved = state.quoteInputs?.find(s => s.receipt?.sha256 === q.capture);
+      check(saved && q.selection?.grade && !q.receipt && !q.selection.lines && !q.selection.offer &&
+        !q.selection.factory, '须引用本版结算，勿重填或改写实选明细');
+      const { offer, factory, lines } = saved.selection;
+      verifyCheckoutImages(root, state.spec, state.material, offer, cache);
+      return { receipt: saved.receipt, selection: { ...q.selection, offer, factory, lines } };
+    });
+    return { ...rest, quotes };
+  }
+  if (batch.mode === 'selection' && !capture)
+    check(answer.quotes.length === 1 && !answer.quotes[0].receipt && answer.quotes[0].selection?.grade === 'red',
+      '新结算须用当页存证，已存结算须引用摘要');
+  const fresh = (answer.quotes ?? []).filter(q => !state.quoteInputs?.some(saved =>
+    q.receipt?.sha256 && saved.receipt?.sha256 === q.receipt.sha256 && saved.selection.offer === q.selection.offer));
+  if (!capture && !fresh.length) return answer;
   const lease = batch.browser;
+  check(lease?.asin === state.asin && lease.actor === context(), '未取得本次采购窗口');
   if (batch.mode === 'selection') {
-    consumePage(page, question(batch));
+    consumePage(page, issued);
     check(
       lease && page.tabId === lease.tabId && page.targetId === lease.targetId && page.offer === lease.offer,
       '采购窗口已变化，请核对原件'
     );
   }
-  check(
-    fresh.length === 1 &&
-      lease?.asin === state.asin &&
-      lease.actor === context() &&
-      fresh[0].selection.offer === lease.offer,
-    '未取得本次采购窗口'
-  );
-  const { receipt, selection } = fresh[0];
-  const binding = receipt ? JSON.parse(original(root, receipt)).ui?.binding : selection.binding;
-  check(lease.binding === binding, '页面绑定已变化，须重看当前页');
+  if (capture) {
+    check(!answer.quotes && !answer.window && lease.offer === capture.offer && lease.binding === capture.ui?.binding &&
+      (!selection || (text(selection.grade) && !selection.lines && !selection.offer && !selection.factory)),
+      '页面绑定已变化，须重看当前页');
+    const window = { start: lease.startedAt, end: new Date(at).toISOString() };
+    const material = supplyMaterial(state, answer.material);
+    const saved = saveCheckout(root, state.spec, capture, window, material, selection);
+    // The new receipt belongs to this visit. Earlier suppliers keep their original observation range.
+    answer = { ...rest, window: { ...window, start: state.window?.start ?? window.start },
+      quotes: [{ ...saved, supersedes: answer.supersedes }] };
+  } else {
+    check(fresh.length === 1 && fresh[0].selection.offer === lease.offer, '未取得本次采购窗口');
+    const { receipt, selection: choice } = fresh[0];
+    const binding = receipt ? JSON.parse(original(root, receipt)).ui?.binding : choice.binding;
+    check(lease.binding === binding, '页面绑定已变化，须重看当前页');
+  }
+  batch.browser = null;
+  return answer;
 }
 
 // Only a specific store enquiry can request advisory use labels. A model
@@ -417,12 +473,16 @@ function shopInquiry(batch, ledger, preferred = []) {
     // Never create a seller lead by joining one page's seller to another's
     // title, qualifying sales, scope decision or breakout date.
     const { id } = source.ref;
-    if (!pages.has(id)) pages.set(id, receipt(ledger, id, 'asin_list'));
-    const { ref, body } = pages.get(id);
+    if (!pages.has(id)) {
+      const { ref, body } = receipt(ledger, id, 'asin_list');
+      pages.set(id, { ref, byAsin: Map.groupBy(body.items, (row) => row.asin) });
+    }
+    const { ref, byAsin } = pages.get(id);
     check(ref.hash === source.ref.hash, '卖家原件已变化');
-    const found = body.items.filter((r) => r.asin === item.row.asin);
-    const row = found[0];
-    if (found.length !== 1 || row.sellerId !== source.sellerId || row.sellerName !== item.row.sellerName ||
+    const found = byAsin.get(item.row.asin);
+    if (found?.length !== 1) continue;
+    const [row] = found;
+    if (row.sellerId !== source.sellerId || row.sellerName !== item.row.sellerName ||
         semantics(row).key !== item.fingerprint) continue;
     const checked = batch.list.classes[item.fingerprint]?.confirmed;
     const used = prior.some((p) => p.request.sellerId === row.sellerId ||
@@ -430,15 +490,14 @@ function shopInquiry(batch, ledger, preferred = []) {
     rows.push({ ...row, use: checked?.use, opportunity: item.display ?? item.key, inScope: true,
       route: used ? 2 : source.route, ref });
   }
-  const shops = chooseShops(rows, batch.asOf, preferred).slice(0, Math.max(0, left));
-  const queries = shopQuestions(rows, batch.asOf).flatMap(({ items }) => items);
+  const { shops, queries } = shopCandidates(rows, batch.asOf, preferred);
   const needed = classification(queries, batch.list.classes).filter(({ key }) => !batch.list.classes[key]?.confirmed);
   const review = queries.map(({ asin, sellerId, title, ref }) => {
     const key = batch.list.items[asin].fingerprint;
     const prior = batch.list.classes[key];
     return { key, asin, sellerId, title, ref, advice: prior?.use, receipt: prior?.ref, request: prior?.request };
   });
-  return { shops, review, needed };
+  return { shops: shops.slice(0, left), review, needed };
 }
 
 function confirmUses(batch, ledger, entries) {
@@ -447,18 +506,17 @@ function confirmUses(batch, ledger, entries) {
   for (const { asin, use, quote, reason } of entries) {
     const row = review.get(asin);
     check(row && text(quote) && text(reason) && text(use), '缺本轮待核用途或依据');
-    const { ref, body } = receipt(ledger, row.ref.id, 'asin_list');
-    check(ref.hash === row.ref.hash && body.items.some((item) => item.asin === asin &&
-      item.sellerId === row.sellerId && item.title === row.title && item.title.includes(quote)), '用途与原件不符');
-    (batch.list.classes[row.key] ??= {}).confirmed = { use, quote, reason, ref };
+    check(row.title.includes(quote), '用途与原件不符');
+    (batch.list.classes[row.key] ??= {}).confirmed = { use, quote, reason, ref: row.ref };
     review.delete(asin);
   }
 }
 
 // Same-day identity may resolve a missing ID, never a conflicting one.
 function shopEvidence(batch, ledger, request, raw, originalIds) {
-  if (request.route !== 2 || !raw.body.items?.some((row) => !text(row.sellerId))) return [];
-  const children = new Set(raw.body.items.filter((r) => !text(r.sellerId)).map((r) => r.asin));
+  if (request.route !== 2) return [];
+  const children = new Set((raw.body.items ?? []).filter((r) => !text(r.sellerId)).map((r) => r.asin));
+  if (!children.size) return [];
   const evidence = [];
   for (const { ref: prior, received } of batch.attempts) {
     if (!received || prior?.tool !== 'asin_list' || prior.day !== batch.asOf || prior.id === raw.ref.id) continue;
@@ -495,21 +553,27 @@ function source(batch, input, ledger) {
     const original = receipt(ledger, input.monthly, 'keyword_aba_list');
     check(original.ref.day === batch.asOf, '月表时点不符');
     options.monthly = original.body;
-    const terms = monthlyTerms(original.body, input.month).filter(
-      (row) => row.keyword.trim().toLowerCase() === input.seed.keyword.trim().toLowerCase()
-    );
-    options.purchases = termLeads(terms, original.ref)
-      .filter((lead) => lead.conversion?.share > 0)
-      .map((lead) => lead.conversion);
+    options.monthlyRef = original.ref;
   }
   if (route === 2) {
     const { shops } = shopInquiry(batch, ledger, [input.sellerId]);
     options.shop = shops.find((row) => row.id === input.sellerId);
   }
-  const request = requestUS(options, batch.attempts.map((t) => t.request), batch.salesWindows);
-  if (options.purchases && route === 3 && input.group === 'B' && input.action === 'products')
-    request.purchases = options.purchases;
-  return request;
+  return requestUS(options, batch.attempts.map((t) => t.request), batch.salesWindows);
+}
+
+function discoveryScope(batch, input) {
+  const { route, index, group = 'A', product } = input;
+  const key = route === 1 ? '1:A' : route === 2 ? '2:shop' : route + ':' + (route === 3 ? group : index);
+  check(product == null || route === 4 || route === 5, '反查仅限本轮外部方向');
+  const first = product == null && initial.includes(key) &&
+    (unstarted(batch.first[key]) || batch.first[key] === 'missing_prerequisite');
+  // Finish the chosen term or external idea even if another source filled the reserve.
+  const monthly = route === 3 && group === 'B' && input.action === 'products' && text(input.seed?.keyword) &&
+    batch.attempts.some(a => a.request.route === 3 && a.request.group === 'B' &&
+      a.request.tool === 'keyword_aba_list' && a.ref?.id === input.monthly && a.status === 'observed' &&
+      a.request.params.keyword.trim().toLowerCase() === input.seed.keyword.trim().toLowerCase());
+  return { firstKey: first ? key : null, optional: !first && product == null && !monthly };
 }
 
 function intake(batch, ledger, input, at, schedule, expectedId) {
@@ -520,6 +584,12 @@ function intake(batch, ledger, input, at, schedule, expectedId) {
     if (expectedId !== undefined) check(result.id === expectedId, '待接原件不符');
     if (input.op === 'unavailable') {
       check(result.status === 'absent' && prior.status === 'requested', '已有登记，不能视作未发送');
+      if (prior.optional && input.cancelled && !schedule.supply.optional) {
+        // A cancelled draft did not use a page. The event and any zero-cost
+        // ledger entry remain. Only a fresh explicit action can request it.
+        batch.attempts.splice(batch.attempts.indexOf(prior), 1);
+        return;
+      }
       prior.status = 'unavailable';
       if (prior.firstKey) batch.first[prior.firstKey] = prior.status;
       if (prior.request.route >= 4 && prior.product == null)
@@ -540,20 +610,9 @@ function intake(batch, ledger, input, at, schedule, expectedId) {
     if (prior.firstKey) batch.first[prior.firstKey] = prior.status;
     return page;
   }
-  const { route, index, group = 'A', product, decisions } = input;
-  // Route one has one initial opportunity. Its default group is A, while
-  // the actual group remains on the request (including a D-first start).
-  const firstKey = route === 1 ? '1:A' : route === 2 ? '2:shop' : route + ':' + (route === 3 ? group : index);
-  check(product == null || route === 4 || route === 5, '反查仅限本轮外部方向');
-  const first = product == null && initial.includes(firstKey) &&
-    (unstarted(batch.first[firstKey]) || batch.first[firstKey] === 'missing_prerequisite');
-  // Finishing a previously selected keyword or external idea is a lookup
-  // within the first pass, even when another source has already filled 4R.
-  const monthly = route === 3 && group === 'B' && input.action === 'products' && text(input.seed?.keyword) &&
-    batch.attempts.some((a) => a.request.route === 3 && a.request.group === 'B' &&
-      a.request.tool === 'keyword_aba_list' && a.ref?.id === input.monthly && a.status === 'observed' &&
-      a.request.params.keyword.trim().toLowerCase() === input.seed.keyword.trim().toLowerCase());
-  check(first || product != null || monthly || schedule.supply.optional, '已停止可选扩搜');
+  const { route, product, decisions } = input;
+  const scope = discoveryScope(batch, input);
+  check(!scope.optional || schedule.supply.optional, '已停止可选扩搜');
   if (route === 4) check(!batch.browser, '采购窗口占用');
   const request = source(batch, input, ledger);
   check(request, '缺少方向或首查入口');
@@ -565,7 +624,7 @@ function intake(batch, ledger, input, at, schedule, expectedId) {
     existing.reusedBy.push(route);
     return;
   }
-  const attempt = { key, request, at, firstKey: first ? firstKey : null, product };
+  const attempt = { key, request, at, ...scope, product };
   const browser = request.provider === 'assistant';
   const result = browser ? input.page : lookup(ledger, { ...request, day: batch.asOf });
   if (input.op === 'prepare') {
@@ -577,7 +636,7 @@ function intake(batch, ledger, input, at, schedule, expectedId) {
     if (route >= 4 && product == null) batch.external[route].push({ ...request, rows: [], status: result.status });
   } else acceptPage(batch, ledger, attempt, result, { decisions }, at);
   batch.attempts.push(attempt);
-  if (attempt.firstKey) batch.first[firstKey] = attempt.status;
+  if (attempt.firstKey) batch.first[attempt.firstKey] = attempt.status;
 }
 
 function parsePage(request, product, raw, evidence) {
@@ -631,7 +690,8 @@ export function inspectPage(db, ledger, id, input) {
   if (request.provider === 'assistant')
     return { request, page: batch.external[request.route].find((page) => page.source === request.source) };
   const result = lookup(ledger, { ...request, day: batch.asOf });
-  if (result.status !== 'reuse') return { request, ...result };
+  if (result.status !== 'reuse') return { request, ...result,
+    optional: attempt?.optional ?? discoveryScope(batch, input).optional };
   const raw = receipt(ledger, result.id, request.tool, request.provider);
   if (attempt?.ref?.hash) check(digest(attempt.ref) === digest(raw.ref), '已登记原件变化');
   if (attempt?.status === 'unusable') return { request, ref: raw.ref, status: attempt.status, issues: attempt.issues };
@@ -639,9 +699,8 @@ export function inspectPage(db, ledger, id, input) {
     ...readPage(request, attempt?.product ?? input.product, raw, shopEvidence(batch, ledger, request, raw, attempt?.identityRefs)) };
 }
 
-function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
+function acceptPage(batch, ledger, attempt, result, input, at) {
   const { request, product } = attempt;
-  const { route } = request;
   const raw =
     request.provider === 'assistant'
       ? result
@@ -649,9 +708,16 @@ function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
   check(raw?.ref?.hash && raw.ref.day === batch.asOf, '缺本期来源');
   attempt.ref = raw.ref;
   const evidence = shopEvidence(batch, ledger, request, raw);
-  if (route === 2) attempt.identityRefs = [...new Set(evidence.map((r) => r.ref.id))];
+  if (request.route === 2) attempt.identityRefs = [...new Set(evidence.map((r) => r.ref.id))];
   const { page, issues } = readPage(request, product, raw, evidence);
   if (!page) return unavailablePage(batch, attempt, 'unusable', issues[0], at);
+  recordPage(batch, ledger, attempt, page, input, at);
+}
+
+// Fresh and reused pages reach the pool only after the same source and receipt checks.
+function recordPage(batch, ledger, attempt, page, { decisions }, at) {
+  const { request, ref } = attempt;
+  const { route } = request;
   attempt.status = page.status;
   attempt.observed = page.observed ?? page.leads?.length ?? page.rows.length;
   attempt.qualified = page.rows.length;
@@ -659,7 +725,7 @@ function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
   attempt.nextCursor = page.nextCursor;
   attempt.identity = page.identity;
   attempt.issues = page.issues;
-  if (route >= 4 && product == null) {
+  if (route >= 4 && attempt.product == null) {
     const prior = batch.external[route].findIndex((p) => p.source === page.source);
     if (prior < 0) batch.external[route].push(page);
     else batch.external[route][prior] = page;
@@ -674,7 +740,7 @@ function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
     }));
     // An already-selected child can be disqualified even on a page whose
     // sampling thresholds it no longer meets.
-    for (const row of raw.body.items ?? []) {
+    for (const row of page.leads) {
       if (decisions?.[row.asin]?.exclude && batch.list.items[row.asin] && !rows.some((r) => r.asin === row.asin))
         rows.push(row);
     }
@@ -682,16 +748,16 @@ function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
     if (attempt.qualified && page.awaitingPurchase?.length) attempt.status = 'observed';
     observe(
       batch.list,
-      { batch: batch.id, route, ref: raw.ref, keyword: request.params.keyword, rows, decisions, independent, at },
+      { batch: batch.id, route, ref, keyword: request.params.keyword, rows, decisions, independent, at },
       stops(batch, ledger)
     );
     if (route !== 2) for (const row of rows) {
       if (!text(row.sellerId)) continue;
-      const origin = batch.list.items[row.asin]?.sources.find((s) => s.ref.id === raw.ref.id && s.route === route);
+      const origin = batch.list.items[row.asin]?.sources.find((s) => s.ref.id === ref.id && s.route === route);
       if (origin) Object.assign(origin, { sellerId: row.sellerId, inScope: row.inScope === true });
     }
   } else if (request.tool === 'keyword_aba_list') {
-    const leads = termLeads(page.leads, raw.ref);
+    const leads = termLeads(page.leads, ref);
     for (const lead of leads) if (lead.conversion?.share > 0) (batch.conversions ??= {})[lead.asin] = lead.conversion;
     attempt.related = leads.length;
     const enriched = leads
@@ -699,7 +765,7 @@ function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
         (!batch.rules.onlyNew || batch.list.items[lead.asin].first === batch.id))
       .map((lead) => ({ ...batch.list.items[lead.asin].row, conversion: lead.conversion }));
     if (enriched.length)
-      observe(batch.list, { batch: batch.id, route, ref: raw.ref, rows: enriched, at }, stops(batch, ledger));
+      observe(batch.list, { batch: batch.id, route, ref, rows: enriched, at }, stops(batch, ledger));
   }
   for (const [asin, member] of Object.entries(batch.members)) {
     const item = batch.list.items[asin];
@@ -878,6 +944,35 @@ function recoverRead(batch, plan, ledger, input, grant, at) {
   delete batch.pause;
 }
 
+function identify(batch, db, ledger, plan, at, input) {
+  const { asin } = input;
+  const member = batch.members[asin], item = batch.list.items[asin];
+  check(!member.id && !member.wait, '已绑定调查对象或暂缓');
+  check(!item.hold && !stopped(stops(batch, ledger), asin, item.key, input.match), '命中交付、冻结或淘汰记录');
+  check(!input.match, '历史身份不存在');
+  member.sources = item.sources;
+  const origin = originIds(item, batch.asOf);
+  const fresh = plan.reads.find((r) => r.asin === asin && r.step === 'refresh' && r.status === 'completed');
+  if (fresh) {
+    check(origin.length || !fresh.issue, fresh.issue);
+    if (!fresh.issue && !origin.includes(fresh.id)) origin.push(fresh.id);
+  }
+  const version = db.prepare(`SELECT coalesce(max(json_extract(state,'$.version')),0)+1 version
+    FROM cases WHERE id GLOB ?`).get(asin + '-v*').version;
+  check(input.version == null || input.version === version, '不能复用旧版商品');
+  const card = begin(db, ledger, { asin, pages: input.pages, origin, version },
+    { batch: batch.id, mode: batch.mode, conversion: item.day === batch.asOf ? item.row.conversion : undefined });
+  check(card.asOf === batch.asOf, '不能复用过期卡');
+  check(eligible(batch.rules, card.target), '本期目标不满足当批限制');
+  if (item.day !== batch.asOf) {
+    check(purchase(card.target), '当天目标缺少有效售价或购买证据');
+    item.row = member.row = card.target;
+    item.day = batch.asOf;
+    if (card.origin) item.sources.push({ ref: card.origin, at, page: digest([batch.id, card.origin.hash]) });
+  }
+  member.id = card.id;
+}
+
 function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
   const { op, asin, reason } = input;
   check(!batch.aborted, '原批已中止，禁止恢复或登记');
@@ -964,12 +1059,9 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
     );
     batch.first[input.name] = 'missing_prerequisite';
   } else if (op === 'fbm') {
-    const rows = fbmLeads(
-      Object.values(batch.list.items)
-        .filter((item) => item.day === batch.asOf && (!batch.rules.onlyNew || item.first === batch.id))
-        .map((item) => item.row)
-    );
-    check((unstarted(batch.first['3:C']) || batch.first['3:C'] === 'missing_prerequisite') && rows.length, '需已有明确 FBM 证据');
+    const existing = Object.values(batch.list.items).some((item) =>
+      item.day === batch.asOf && (!batch.rules.onlyNew || item.first === batch.id) && fbmLead(item.row));
+    check((unstarted(batch.first['3:C']) || batch.first['3:C'] === 'missing_prerequisite') && existing, '需已有明确 FBM 证据');
     batch.first['3:C'] = 'reused';
   } else if (op === 'directions') {
     const route = input.route;
@@ -979,7 +1071,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
     );
     const currentReceipt = (id, tool) => {
       const row = receipt(ledger, id, tool);
-      check(row.ref.day === batch.asOf, '不能沿用其他日期的反查资料');
+      check(row.ref.hash && row.ref.day === batch.asOf, '不能沿用其他日期的反查资料');
       return row;
     };
     const plan = directions(batch.external[route], input.choices, {
@@ -994,8 +1086,8 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
       const { request, ref } = page;
       const key = requestKey(request);
       const previous = batch.attempts.find((t) => t.key === key);
-      const reused = { key, request, at, product: page.idea.keyword };
-      acceptPage(batch, ledger, reused, { id: ref.id }, input, at);
+      const reused = { key, request, at, product: page.idea.keyword, ref };
+      recordPage(batch, ledger, reused, page, input, at);
       if (previous) (previous.reusedBy ??= []).push(route);
       else batch.attempts.push(reused);
     }
@@ -1022,20 +1114,24 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
       '词表日期不符'
     );
     batch.plans[5] = selectDirections(plan, input.choices, readings);
-  } else if (['offerPage', 'prepareOffers', 'receiveOffers'].includes(op)) {
+  } else if (['take', 'offerPage', 'prepareOffers', 'receiveOffers'].includes(op)) {
     const task = plan.tasks.find((t) => t.asin === asin);
-    check(task?.step === 'sourcing' && !['stop_prohibited', 'check_access'].includes(task.next) &&
-      task.question === input.cardQuestion, '缺当版货源查看任务');
+    const taking = op === 'take';
+    check(task?.step === 'sourcing' && (op === 'receiveOffers' || task.canTake) &&
+      (task.question === input.cardQuestion || (taking && batch.mode !== 'selection' && !input.cardQuestion)),
+      '缺当版货源查看任务或窗口已占用，须先核准可比名单、准入与美站包规');
     const card = get(db, task.id, ledger);
-    const pages = card.offerPages ?? [];
+    const pages = card.offerPages ??= [];
+    let key = input.page;
     if (op === 'receiveOffers') {
       const task = batch.decisions?.[input.request];
       check(task?.input.spec_sha256 === digest(card.spec), '货源辅助不属于当前套装');
       receivedOffers(ledger, task, pages.find((page) => page.key === task.page), input.ref);
       delete batch.decisions[input.request];
-    } else {
+    } else if (!taking || input.offers != null || input.ref != null) {
       const { order, page } = planOffers(card, input, op === 'prepareOffers');
       if (batch.mode === 'selection' || page.ref) original(root, page.ref, true);
+      key = page.key;
       if (!pages.some((p) => p.key === page.key)) pages.push(page);
       if (order) {
         for (const request of plan.assistance) {
@@ -1047,7 +1143,12 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
         (batch.decisions ??= {})[order.logicalRequestId] = order;
       }
     }
-    saveOffers(db, card.id, pages);
+    if (taking) {
+      batch.browser = take(batch, card, input, key, at);
+      member.last = at;
+    }
+    if (pages.length) db.prepare("UPDATE cases SET state=json_set(state,'$.offerPages',json(?)) WHERE id=?")
+      .run(JSON.stringify(pages), card.id);
   } else if (op === 'prepareUses') {
     const { needed } = shopInquiry(batch, ledger);
     const requested = new Set(input.keys);
@@ -1076,30 +1177,41 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
   } else if (op === 'compare') {
     check(plan.choices?.length, '须先核验待交付商品或等待空位');
     check(input.display === plan.display, '请先查看本次完整比较名单');
-    const selected = compare(batch.list, scope(batch), { ...input, at, slots: plan.slots });
+    const selected = compare(batch.list, scope(batch), { ...input, at, slots: plan.slots }, plan.choices);
+    const reopened = {};
     for (const item of selected) {
       const { row, key, sources } = item;
-      batch.members[row.asin] = { row, key, sources, last: at, previous: item.previous, change: item.change,
-        distinct: input.distinct?.[row.asin] };
+      const previous = batch.members[row.asin];
+      check(!previous || previous.reenter, '该款已在本批调查');
+      if (item.change) {
+        checkRepresentative(batch, item, ledger);
+        const { ref } = item.change;
+        if (ref.file) original(root, { file: ref.file, sha256: ref.hash });
+        if (ref.id) check(receipt(ledger, ref.id, ref.tool, ref.provider).ref.hash === ref.hash, '重入依据已变化');
+      }
+      const id = previous?.id;
+      batch.members[row.asin] = { id, reads: previous?.reads, row, key, sources, last: at,
+        previous: item.previous, change: item.change, distinct: input.distinct?.[row.asin] };
+      if (id && previous.done) {
+        const correct = ['pending_price', 'below_price'].includes(previous.done) ? 'pricing' : 'sourcing';
+        submit(db, ledger, { id, question: current(get(db, id, ledger)).question, correct, reason: item.change.reason },
+          root, batch.id, at);
+        reopened[row.asin] = correct;
+      } else if (id) {
+        // A result prepared before the gap cannot answer the restored question.
+        db.prepare("UPDATE cases SET revision=revision+1,state=json_set(state,'$.revision',revision+1) WHERE id=?").run(id);
+      } else if (batch.mode === 'selection' && originIds(item, batch.asOf).length)
+        identify(batch, db, ledger, plan, at, { asin: row.asin });
     }
-  } else if (op === 'reconsider') {
+    return reopened;
+  } else if (op === 'reconsider' || op === 'resume') {
     const item = batch.list.items[asin];
-    check(reconsiderable(batch.list, item) &&
+    if (op === 'resume') check(member?.wait && !member.withdrawn && !member.reenter, '须为本款暂缓，预览恢复需核同一版本');
+    else check(reconsiderable(batch.list, item) &&
       (!member || item.status === 'ended' || member.done?.startsWith('pending_')), '须为待证项或可纠正的原结论');
     checkRepresentative(batch, item, ledger);
     attachChange(batch, item, input, ledger, root, at);
-    if (member) {
-      check(plan.slots > 0, '尚无空位');
-      const prior = get(db, member.id, ledger);
-      const correct = ['pending_price', 'below_price'].includes(member.done) ? 'pricing' : 'sourcing';
-      submit(db, ledger, { id: member.id, question: current(prior).question, correct, reason: item.change.reason },
-        root, batch.id, at);
-      delete member.done;
-      delete member.lead;
-      Object.assign(member, { previous: item.previous, change: item.change, last: at });
-      item.status = 'active';
-      return correct;
-    }
+    if (member) member.reenter = true;
     item.status = 'waiting';
   } else if (op === 'refill') {
     check(plan.supply.canRefill && !batch.exhausted && text(reason), '同一缺口不得重复补量');
@@ -1120,49 +1232,39 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
     );
     const item = batch.list.items[asin];
     const state = member.id && get(db, member.id, ledger);
+    if ((input.cardQuestion || (op === 'wait' && input.binding != null)) && ['wait', 'finish', 'identify'].includes(op))
+      check(plan.tasks.some(t => t.asin === asin && t.question === input.cardQuestion),
+      '商品问题已变化');
+    if (op === 'release' || (op === 'wait' && input.binding != null)) {
+      check(batch.browser?.asin === asin && batch.browser.actor === context() &&
+        (input.binding === batch.browser.binding || (op === 'release' && input.binding == null)), '窗口归属不符');
+      batch.browser = null;
+      if (op === 'release') {
+        member.last = at;
+        return;
+      }
+    }
     if (op === 'identify') {
-      check(!state && !member.wait, '已绑定调查对象或暂缓');
-      check(!item.hold && !stopped(stops(batch, ledger), asin, item.key, input.match), '命中交付、冻结或淘汰记录');
-      check(!input.match, '历史身份不存在');
-      member.sources = item.sources;
-      const origin = originIds(item, batch.asOf);
-      const fresh = plan.reads.find((r) => r.asin === asin && r.step === 'refresh' && r.status === 'completed');
-      if (fresh) {
-        const raw = receipt(ledger, fresh.id, 'asin_list');
-        check(raw.ref.day === batch.asOf && raw.params.asins?.length === 1 && raw.params.asins[0] === asin &&
-          raw.body.dataMode === 'NEAR_30_DAYS', '当天认款的原件与目标不符');
-        if (!origin.includes(fresh.id)) origin.unshift(fresh.id);
-      }
-      const version = db.prepare(`SELECT coalesce(max(json_extract(state,'$.version')),0)+1 version
-        FROM cases WHERE id GLOB ?`).get(asin + '-v*').version;
-      check(input.version == null || input.version === version, '不能复用旧版商品');
-      const card = begin(db, ledger, { asin, pages: input.pages, origin, version });
-      check(card.asOf === batch.asOf && card.revision === 1 && !card.batch && !card.frozen, '不能复用过期或冻结卡');
-      check(eligible(batch.rules, card.target), '本期目标不满足当批限制');
-      if (item.day !== batch.asOf) {
-        check(purchase(card.target), '当天目标缺少有效售价或购买证据');
-        item.row = member.row = card.target;
-        item.day = batch.asOf;
-        if (card.origin) item.sources.push({ ref: card.origin, at, page: digest([batch.id, card.origin.hash]) });
-      }
-      if (item.row.conversion?.ref?.day === batch.asOf) card.target.conversion = item.row.conversion;
-      db.prepare('UPDATE cases SET state=? WHERE id=?').run(
-        JSON.stringify({ ...card, batch: batch.id, mode: batch.mode }),
-        card.id
-      );
-      member.id = card.id;
+      identify(batch, db, ledger, plan, at, input);
     } else if (op === 'answer') {
       check(!member.wait && member.id && member.id === input.answer.id, '不属于当前调查');
-      if (state.step === 'sourcing' && !input.answer.correct)
-        checkWindow(batch, state, input.answer, root, input.binding);
+      check(!plan.queued.includes(asin), '返工保留位置，请等待调查空位');
+      const { correct, capture, quotes } = input.answer;
+      if (correct && (capture || quotes))
+        check(correct === 'sourcing' && !capture && !input.answer.terms && quotes?.length && quotes.every(q => q.capture),
+          '更正解释只引用已存结算。新报价先回到采购步骤');
+      const answer = (state.step === 'sourcing' && !correct) || (correct && quotes)
+        ? bindQuotes(batch, state, input, root, at) : input.answer;
+      check(batch.browser?.asin !== asin, '先保存本页结算，或明确释放页面');
       const fx = input.answer.terms?.fx;
       if (['pricing', 'sourcing'].includes(state.step) && fx) {
         check(!batch.fx || digest(batch.fx) === digest(fx), '本批汇率或依据不一致');
         batch.fx = fx;
       }
-      const next = submit(db, ledger, input.answer, root, batch.id, at, { reads: plan.reads, attempts: batch.attempts });
+      const next = submit(db, ledger, answer, root, batch.id, at, { reads: plan.reads, attempts: batch.attempts });
       member.id = next.id;
-      if (batch.browser?.asin === asin) batch.browser = null;
+      if (reviewStep(next.step) || next.step === 'preview') delete member.returned;
+      else if (reviewStep(state.step) || state.step === 'preview') member.returned = batch.revision;
       if (next.step === 'preview') item.status = 'preview';
       else if (item.status === 'preview') item.status = 'active';
       if (next.step === 'closed') {
@@ -1187,13 +1289,6 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
         member.done = 'batch_requirements';
         item.status = 'waiting';
       }
-    } else if (op === 'take') {
-      check(!member.wait, '暂缓中');
-      batch.browser = take(batch, state, input.binding, input);
-      if (state.offerPages) saveOffers(db, state.id, state.offerPages);
-    } else if (op === 'release') {
-      check(batch.browser?.asin === asin, '窗口归属不符');
-      batch.browser = null;
     } else if (op === 'wait' || op === 'finish' || op === 'withdraw') {
       check(text(reason) && batch.browser?.asin !== asin, '需释放页面并注明原因');
       check(!member.wait && (op !== 'withdraw' || state?.step === 'preview'), '只能撤回当前预览');
@@ -1209,21 +1304,15 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
         member.withdrawn = op === 'withdraw';
         defer(batch, member, item, reason, input.resumeWhen, state, plan.tasks.find(t => t.asin === asin)?.catalog);
       }
-    } else if (op === 'resume' || op === 'restore') {
-      check(member.wait && plan.slots > 0, '未暂缓或尚无空位');
+    } else if (op === 'restore') {
+      check(member.wait && plan.supply.openings > 0, '未暂缓或尚无空位');
       checkRepresentative(batch, item, ledger);
-      if (op === 'resume') {
-        check(!member.withdrawn, '预览恢复需核同一版本');
-        attachChange(batch, item, input, ledger, root, at);
-        member.change = item.change;
-        member.previous = item.previous;
-        if (!member.id) member.row = item.row;
-      } else check(member.withdrawn && text(reason) && state?.step === 'preview', '只能恢复原版核验预览');
+      check(member.withdrawn && text(reason) && state?.step === 'preview', '只能恢复原版核验预览');
       delete member.wait;
       delete member.withdrawn;
       delete member.resumeWhen;
-      item.status = op === 'restore' ? 'preview' : 'active';
-      if (op === 'restore') check(collect(batch, db, ledger, root, at).cards.some((c) => c.id === state.id),
+      item.status = 'preview';
+      check(collect(batch, caseStates(db, batch), ledger, root, at).cards.some((c) => c.id === state.id),
         '原签审或证据已失效');
     } else throw Error('不支持此操作');
     member.last = at;
@@ -1308,7 +1397,7 @@ export function authorize(db, ledger, batch, grant) {
 
 // Capture no authorization result. Re-read the live batch each time a
 // transport leaves a queue, including during quota checks and model calls.
-export function dispatchGrant(db, ledger, grant, asin, cardQuestion) {
+export function dispatchGrant(db, ledger, grant, asin, cardQuestion, optional = false) {
   const checkNow = () => {
     const stored = db.prepare('SELECT state FROM rehearsals WHERE id=?').get(grant.batch);
     if (!stored) return false;
@@ -1322,21 +1411,31 @@ export function dispatchGrant(db, ledger, grant, asin, cardQuestion) {
       Date.now() >= batch.deadline ||
       Date.now() >= grant.deadline ||
       batch.asOf !== grant.day ||
-      sharedPauses(ledger).length ||
-      requiredStop(cardReads(batch, db, ledger, true), batch, ledger)
+      sharedPauses(ledger).length
     )
       return false;
-    if (Object.keys(batch.publication ?? {}).length >= batch.target) {
-      batch.list = readPool(db, batch);
-      if (collect(batch, db, ledger, localRoot, Date.now(), true).cards.length >= batch.target) return false;
+    const member = batch.members[asin];
+    if (asin && (!member || member.done || member.wait)) return false;
+    if (asin || optional) batch.list = readPool(db, batch);
+    const item = batch.list?.items[asin];
+    if (asin && (!item || item.hold || item.exclusion)) return false;
+    const capacity = optional || member?.returned || item?.status === 'preview' ||
+      Object.keys(batch.publication ?? {}).length >= batch.target;
+    const states = caseStates(db, batch, !capacity, member?.id);
+    const { reads, records } = cardReads(batch, states, ledger, !capacity, member?.id);
+    if (requiredStop(reads, batch, ledger)) return false;
+    if (capacity) {
+      batch.list ??= readPool(db, batch);
+      const projected = collect(batch, states, ledger, localRoot, Date.now(), true);
+      projected.records = records;
+      const { supply, queued } = inventory(batch, projected, ledger, { started: true, stopped: batch.exhausted });
+      if (optional && !supply.optional)
+        throw Object.assign(Error('已停止可选扩搜'), { code: 'DISCOVERY_FULL', not_dispatched: true });
+      if (!supply.remaining || queued.includes(asin)) return false;
     }
     if (asin) {
-      const member = batch.members[asin];
-      if (!member || member.done || member.wait) return false;
-      const item = readPool(db, batch).items[asin];
-      if (!item || item.hold || item.exclusion) return false;
       if (!member.id) return cardQuestion === refreshKey(batch, member) && !originIds(item, batch.asOf).length;
-      if (cardQuestion && current(get(db, member.id, ledger)).question !== cardQuestion) return false;
+      if (cardQuestion && current(resolveCard(states.get(member.id), ledger, records)).question !== cardQuestion) return false;
     }
     return true;
   };
@@ -1372,13 +1471,13 @@ export function openBatch(db, config, ledger, grant) {
     const prior = db.prepare("SELECT json_remove(state,'$.final.cards') state FROM rehearsals ORDER BY rowid DESC LIMIT 1").get();
     const previous = prior && JSON.parse(prior.state);
     const fresh = grant?.freshAfter &&
-      freshStart(previous, config, grant, previous ? cardReads(previous, db, ledger) : []);
+      freshStart(previous, config, grant, previous ? cardReads(previous, caseStates(db, previous, true), ledger).reads : []);
     if (previous?.aborted) {
       check(grant && !grant.closeStopped && !grant.freshAfter && previous.mode === 'selection' &&
         previous.id !== config.id && previous.events.at(-1)?.op === 'closeStopped', '须另获独立新批授权');
       previous.list = readPool(db, previous);
-      const plan = schedule(previous, db, config.started, collect(previous, db, ledger, localRoot),
-        sharedPauses(ledger), cardReads(previous, db, ledger), ledger);
+      const data = collect(previous, caseStates(db, previous), ledger, localRoot);
+      const plan = schedule(previous, db, config.started, data, sharedPauses(ledger), ledger);
       checkStopped(previous, plan, ledger, previous.aborted.receipt);
     } else check(!previous || fresh || previous.final?.registered, '请先接续当前回放');
     const startedLast = previous?.attempts.some((t) => t.request.route === 4);
@@ -1434,9 +1533,9 @@ export function displayReport(db, id, previous, ledger, at = Date.now(), root = 
     if (batch.final?.registered) return batch.final;
     batch.list = readPool(db, batch);
     using original = ledger ? null : sharedLedger();
-    const data = collect(batch, db, ledger ?? original, root, at, false,
+    const data = collect(batch, caseStates(db, batch), ledger ?? original, root, at, false,
       previous?.batch === id && !previous.registered ? previous.cards : undefined);
-    const failure = requiredStop(cardReads(batch, db, ledger ?? original, true), batch, ledger ?? original);
+    const failure = requiredStop(cardReads(batch, data.states, ledger ?? original, true).reads, batch, ledger ?? original);
     return report(batch, data, at, failure);
   } finally {
     db.exec('ROLLBACK');
@@ -1480,55 +1579,57 @@ export function batchStatus(db, ledger, id, input, at = Date.now(), root = local
     }
     if (!batch.final) batch.list = readPool(db, batch);
     const compact = brief && !['preview', 'register', 'restore'].includes(input?.op);
-    const read = () => (batch.final ? batch.final : collect(batch, db, ledger, root, at, compact));
+    const read = () => batch.final ?? collect(batch, caseStates(db, batch), ledger, root, at, compact);
     const data = read();
     let refreshed = data;
     const pauses = sharedPauses(ledger);
-    const reads = cardReads(batch, db, ledger);
-    const plan = schedule(batch, db, at, data, pauses, reads, ledger);
+    const plan = schedule(batch, db, at, data, pauses, ledger);
+    let result = plan;
     const hash = input && !batch.final && digest(input);
     if (hash && !batch.events.some((e) => e.hash === hash)) {
       check(matchesQuestion(plan, input), '批次问题已更新');
-      const correct = advance(batch, input, db, ledger, plan, data, at, root, grant);
+      const reopened = advance(batch, input, db, ledger, plan, data, at, root, grant);
       if (batch.mode === 'selection') at = batch.final?.checkedAt ?? Date.now();
       const member = batch.members[input.asin];
       batch.events.push({
         at, op: input.op, asin: input.asin, reason: input.reason, hash,
+        ...(input.op === 'unavailable' && input.cancelled && { cancelled: input.key }),
         ...(input.op === 'recoverRead' && { receipt: input.receipt }),
         ...(['receiveOffers', 'classify'].includes(input.op) && { decision: input.ref }),
-        ...(input.change && { change: batch.list.items[input.asin]?.change }),
+        ...(input.change && { change: batch.list.items[input.asin]?.change, comparisonOnly: true }),
         ...(input.op === 'compare' && {
+          reopened,
           display: input.display, shown: input.shown, selected: input.selected, backup: input.backup,
+          cohort: plan.choices.map(({ row, day, first }) =>
+            [listingAge(row, day), first === batch.id && batch.list.items[row.asin].first === batch.id]),
           origins: plan.choices.map(({ sources }) => sources.map(({ route, independent, ref }) =>
             [route, ref.id, independent === true])),
         }),
         step: input.op === 'answer' ? get(db, member.id)?.step : undefined,
-        correct: input.op === 'answer' ? input.answer.correct : correct, done: member?.done,
+        correct: input.op === 'answer' ? input.answer.correct : undefined, done: member?.done,
       });
       batch.revision++;
       const stopping = input.op === 'pause' || input.op === 'closeStopped';
       refreshed = stopping || input.op === 'preview' ? data : read();
       if (!batch.final && !stopping) publish(batch, refreshed.cards, at, input.op === 'preview');
-      if (!batch.final && !stopping && input.op !== 'refill' && input.op !== 'recover1688') {
-        const { previews, available } = inventory(batch, refreshed);
-        batch.refill = reserve({
-          target: batch.target,
-          previews,
-          opportunities: available,
-          refill: batch.refill,
-          before: plan.supply,
-          observed: ['observe', 'receive', 'directions'].includes(input.op),
-          consumed: member?.id && (member.done || member.wait) && ['answer', 'wait', 'finish'].includes(input.op)
-            ? member.key : null,
-        }).refill;
-      }
+      const transition = !batch.final && !stopping && input.op !== 'refill' && input.op !== 'recover1688' && {
+        before: plan.supply,
+        observed: ['observe', 'receive', 'directions'].includes(input.op),
+        consumed: member?.id && (member.done || member.wait) && ['answer', 'wait', 'finish'].includes(input.op)
+          ? member.key : null,
+      };
+      result = schedule(batch, db, at, refreshed, pauses, ledger, transition);
+      if (transition) batch.refill = result.supply.refill;
+      const event = batch.events.at(-1);
+      if (input.asin && result.queued?.includes(input.asin)) event.queued = true;
+      const admitted = plan.queued.filter(asin => result.tasks?.some(t => t.asin === asin));
+      if (admitted.length) event.admitted = admitted;
       const { list, ...state } = batch;
       if (batch.freshAfter) state.list = list;
       else if (!stopping) savePool(db, batch, list);
       if (batch.final) delete state.delivered;
       db.prepare('UPDATE rehearsals SET state=? WHERE id=?').run(JSON.stringify(state), id);
     }
-    const result = input ? schedule(batch, db, at, refreshed, pauses, cardReads(batch, db, ledger), ledger) : plan;
     if (hash && input.op === 'recoverRead') {
       check(!result.failure && !result.pendingRequests.length, '仍有其他在途或停机');
       check((batch.mode === 'selection' ? Date.now() : at) < batch.deadline, '接续已到截止时间，保留暂停');

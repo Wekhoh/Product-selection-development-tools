@@ -20,6 +20,11 @@ const choices = (pages) =>
       reason: '标题给出规格 ' + i,
     }));
 const [opportunity, arrivals] = externalStart(4, 1);
+const arrivalBoard = {
+  ranking_kind: 'new_arrival',
+  url: 'https://air.1688.com/kapp/1688-global/sales/cn-ranking?countryCode=CN&platform=cbu&rankingName=New_Arrivals',
+  items: series((i) => ({ title: '新品 ' + i })),
+};
 const domestic = [
   externalPage(opportunity, {
     ref: 'first',
@@ -33,14 +38,7 @@ const domestic = [
       })),
     },
   }),
-  externalPage(arrivals, {
-    ref: 'second',
-    body: {
-      ranking_kind: 'new_arrival',
-      url: 'https://air.1688.com/kapp/1688-global/sales/cn-ranking?countryCode=CN&platform=cbu&rankingName=New_Arrivals',
-      items: series((i) => ({ title: '新品 ' + i })),
-    },
-  }),
+  externalPage(arrivals, { ref: 'second', body: arrivalBoard }),
 ];
 
 test('国内按启动轮次切组，恢复不变，两榜合计五方向，原始标题与出处可回读', () => {
@@ -59,18 +57,8 @@ test('国内按启动轮次切组，恢复不变，两榜合计五方向，原�
   assert.throws(() => directions(domestic, all.slice(18, 24)), /两榜/);
   assert.throws(() => directions(domestic, [all[0], { ...all[1], keyword: 'ITEM  0' }]), /原文/);
   assert.throws(() => directions([domestic[0], domestic[0]], []), /重复/);
-  assert.throws(
-    () =>
-      externalPage(arrivals, {
-        ref: 1,
-        body: {
-          ranking_kind: 'new_arrival',
-          url: 'https://air.1688.com/kapp/1688-global/sales/cn-ranking?countryCode=US&platform=cbu&rankingName=New_Arrivals',
-          items: [{ title: 'other' }],
-        },
-      }),
-    /榜名/
-  );
+  const wrongCountry = { ...arrivalBoard, url: arrivalBoard.url.replace('countryCode=CN', 'countryCode=US') };
+  assert.throws(() => externalPage(arrivals, { ref: 1, body: wrongCountry }), /榜名/);
 });
 
 const [reddit, pin, etsy] = externalStart(5, 1);
@@ -93,10 +81,12 @@ const edit = series((i) => ({
   currency: 'USD',
   url: 'https://etsy.com/listing/' + i,
 }));
+const forum = (items, params = reddit.params) => externalPage(reddit, { params, ref: 11, body: { items } });
+const listings = (items) => externalPage(etsy, { ref: 13, body: { url: etsy.params.url, items } });
 const pages = [
-  externalPage(reddit, { params: reddit.params, ref: 11, body: { items: posts } }),
+  forum(posts),
   externalPage(pin, { ref: 12, body: pinBody }),
-  externalPage(etsy, { ref: 13, body: { url: etsy.params.url, items: edit } }),
+  listings(edit),
 ];
 test('站外三处取原序前20，限制求购帖窗口和购物趋势读法，精选截取后按同一实物美元价取舍', () => {
   assert.equal(choices(pages).length, 60);
@@ -107,31 +97,14 @@ test('站外三处取原序前20，限制求购帖窗口和购物趋势读法，
   items[0].price = 29.98;
   items[1].physical = false;
   items[2].currency = 'CAD';
-  const filtered = externalPage(etsy, { ref: 1, body: { url: etsy.params.url, items } });
+  const filtered = listings(items);
   assert.equal(choices([filtered]).length, 17);
-  assert.throws(() => directions([filtered], [{ ...choices(pages)[40] }]), /原文/);
-  assert.throws(
-    () =>
-      externalPage(reddit, {
-        ref: 2,
-        body: { items: posts },
-        params: { ...reddit.params, arguments: { ...reddit.params.arguments, timeRange: 'month' } },
-      }),
-    /检索/
-  );
+  assert.throws(() => directions([filtered], [choices(pages)[40]]), /原文/);
+  const month = { ...reddit.params, arguments: { ...reddit.params.arguments, timeRange: 'month' } };
+  assert.throws(() => forum(posts, month), /检索/);
   assert.throws(() => externalPage(pin, { ref: 3, body: { ...pinBody, order: 'popularity' } }), /点击/);
   assert.throws(() => externalPage(pin, { ref: 3, body: { ...pinBody, items: [] } }), /空页/);
-  const partial = directions(
-    [
-      externalPage(pin, { status: 'failed' }),
-      externalPage(reddit, {
-        ref: 4,
-        params: reddit.params,
-        body: { items: [] },
-      }),
-    ],
-    []
-  );
+  const partial = directions([externalPage(pin, { status: 'failed' }), forum([])], []);
   assert.deepEqual(
     partial.sources.map((p) => p.status),
     ['failed', 'empty']
@@ -177,7 +150,8 @@ test('两路同口径查美站代表款首屏，保留原行与反查去向，�
     assert.throws(() => externalProducts(req, reply({ ...params, reviewCount: { min: 10 } })), /反查/);
     assert.equal(externalProducts(req, reply(params, [{ ...product, monthlySales: null }])).status, 'missing');
     if (req.route === 5) {
-      const plan = directions(inputs, all.slice(0, 6), { reused: [reply(params)] });
+      const findProduct = (r) => r.params.keyword === params.keyword && reply(params);
+      const plan = directions(inputs, all.slice(0, 6), { findProduct });
       assert.equal(plan.reused[0].status, 'empty');
       assert.equal(plan.requests.length, 5);
       assert.equal(plan.needsChoice, false);

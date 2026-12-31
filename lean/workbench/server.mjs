@@ -126,11 +126,10 @@ function snapshot(report, previous) {
     .filter(Boolean)
     .join(' · ');
   const catalog = { batches: registered ? [batch] : [], previews: registered ? [] : [batch], issues: [] };
-  const countText = batch.countText.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   return {
     refresh: () => catalog,
     lookup: (key) => (key === id ? batch : null),
-    read: (key) => (key === id ? { html: original({ ...batch, countText }, items) } : null),
+    read: (key) => (key === id ? { html: original(batch, items) } : null),
     item: (key, n) => (key === id ? items[n - 1] : null),
   };
 }

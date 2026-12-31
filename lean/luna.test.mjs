@@ -5,7 +5,7 @@ import { OpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { executeIdempotentTask } from '../src/openai/idempotent-executor.mjs';
 import { decideWithLuna } from './reads.mjs';
 import { classification } from './pool.mjs';
-import { classify, offerPage, planOffers, receivedOffers, readDecision, supplierOrder } from './luna.mjs';
+import { classify, planOffers, receivedOffers, readDecision } from './luna.mjs';
 
 // Exercise the actual wire validator, reservation and stored receipt with no HTTP or real account.
 function example(t, answers) {
@@ -31,6 +31,8 @@ const term = { keyword: 'book press', context: 'bookbinding' };
 const uses = ['bookbinding', 'crafts'];
 const spec = { asin: item.asin, version: 1, description: item.title, components: [{ id: 'press', perSet: 1 }] };
 const grant = { mode: 'authorized', fixture: true, deadline: Number.MAX_SAFE_INTEGER, check: () => true };
+const assist = (offers, positions, card = { spec }) =>
+  planOffers(card, { offers, positions, reason: 'identify kit' }, true).order;
 
 test('semantic classification is stable across route, ranking and price, bound to exact questions and paid receipt', async (t) => {
   const task = classify(classification([item, term], {}), uses);
@@ -49,19 +51,14 @@ test('semantic classification is stable across route, ranking and price, bound t
       ],
     },
   ]);
-  const { attempt_id: id } = await source.run(task);
+  const rows = await decideWithLuna(source.client, task, grant);
+  const id = rows[0].ref;
   assert.equal(source.client.ledger.getAttemptById(id).usage_cost_micros, 111);
   assert.deepEqual(source.calls[0], task.request);
-  assert.equal((await source.run(repeat)).attempt_id, id);
-  assert.equal(source.calls.length, 1);
-  const rows = readDecision(source.db, JSON.parse(JSON.stringify(task)), id);
+  assert.deepEqual(readDecision(source.db, JSON.parse(JSON.stringify(task)), id), rows);
   assert.deepEqual(await decideWithLuna(source.client, repeat, grant), rows);
   assert.equal(source.calls.length, 1);
-  assert.deepEqual(
-    rows.map((row) => row.use),
-    ['bookbinding', 'unknown']
-  );
-  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((row) => row.use), ['bookbinding', 'unknown']);
   const changed = structuredClone(task);
   changed.request.questions[0].choices[0].description = 'unrelated';
   assert.throws(() => readDecision(source.db, changed, id));
@@ -74,17 +71,15 @@ test('page registration retains unsubmitted rows and original position 59 withou
   offers[1] = { offer: 998, loaded: false, thumbnail: 'not available', sent: true, inspected: true };
   offers[2] = { offer: 997 };
   offers[58] = { offer: '10000000000000000059', loaded: true, title: 'rear kit' };
-  const page = offerPage(offers);
+  const { page, order } = planOffers({ spec }, { offers });
+  assert.equal(order, false);
   assert.equal(page.rows.length, 59);
   assert.deepEqual(page.rows[1], { offer: '998', position: 2, seen: true, loaded: false, sent: false, inspected: false });
   assert.equal(page.rows[2].loaded, null);
   assert.equal(page.rows[58].title, 'rear kit');
-  assert.equal(page.select().length, 58);
-  assert.throws(() => page.select([2]));
-  assert.throws(() => page.select([60]));
-  assert.throws(() => page.select([3, 3]));
-  assert.equal(supplierOrder(spec, page.select([])), null);
-  const task = supplierOrder(spec, page.select([59, 3, 1]));
+  assert.equal(assist(offers).positions.length, 58);
+  for (const positions of [[2], [60], [3, 3], [], null]) assert.throws(() => assist(offers, positions));
+  const task = assist(offers, [59, 3, 1]);
   assert.equal(task.request.questions.length, 3);
   const source = example(t, [
     { name: 'q2', type: 'choice', choice: 'g0' },
@@ -97,25 +92,25 @@ test('page registration retains unsubmitted rows and original position 59 withou
     [['999', 1, 'inspect first'], [offers[58].offer, 59, 'inspect first'], ['997', 3, 'unknown']]
   );
   assert.ok(page.rows.every((row) => row.seen && !row.sent && !row.inspected));
-  const registered = planOffers({ spec }, { offers, positions: [59, 3, 1], reason: 'identify kit' }, true);
-  assert.throws(() => receivedOffers(source.db, registered.order, registered.page, 'foreign'));
-  receivedOffers(source.db, registered.order, registered.page, id);
-  assert.deepEqual(registered.page.rows.filter((row) => row.sent).map((row) => row.position), [1, 3, 59]);
-  assert.equal(registered.page.rows[2].advice, 'unknown');
-  assert.equal(registered.page.rows[58].inspected, false);
+  assert.throws(() => receivedOffers(source.db, task, page, 'foreign'));
+  receivedOffers(source.db, task, page, id);
+  assert.deepEqual(page.rows.filter((row) => row.sent).map((row) => row.position), [1, 3, 59]);
+  assert.equal(page.rows[2].advice, 'unknown');
+  assert.equal(page.rows[58].inspected, false);
   assert.throws(() => readDecision(source.db, { ...task, positions: [59, 1, 1] }, id));
 });
 
 test('registration checks real offer numbers and unique page positions independently of model limits', () => {
+  const register = (offers) => planOffers({ spec }, { offers }).page;
   const repeat = [{ offer: '001', position: 59 }, { offer: '001', position: 1 }];
-  assert.deepEqual(offerPage(repeat).rows.map((row) => row.position), [1, 59]);
-  assert.throws(() => supplierOrder(spec, repeat));
+  assert.deepEqual(register(repeat).rows.map((row) => row.position), [1, 59]);
+  assert.throws(() => assist(repeat));
   for (const offer of [null, 'abc', '0', 0, -1, Number.MAX_SAFE_INTEGER + 1])
-    assert.throws(() => offerPage([{ offer }]));
+    assert.throws(() => register([{ offer }]));
   for (const position of [null, 0, 1.5, '1'])
-    assert.throws(() => offerPage([{ offer: '101', position }]));
-  assert.throws(() => offerPage([{ offer: '101' }, { offer: '102', position: 1 }]));
-  assert.throws(() => supplierOrder(spec, [{ offer: '101', loaded: false }]));
+    assert.throws(() => register([{ offer: '101', position }]));
+  assert.throws(() => register([{ offer: '101' }, { offer: '102', position: 1 }]));
+  assert.throws(() => assist([{ offer: '101', loaded: false }]));
 });
 
 test('offer page binds images and spec, keeps order within each grade and labels shared sources', async (t) => {
@@ -129,22 +124,20 @@ test('offer page binds images and spec, keeps order within each grade and labels
     { offer: '300', factory: 'factory-two', title: 'kit' },
     { offer: '100', title: 'other', thumbnail: other },
   ];
-  const page = offerPage(offers);
-  assert.ok(!JSON.stringify(page.rows).includes('base64'));
-  const { page: registered, order } = planOffers({ spec }, { offers });
-  assert.equal(order, false);
+  const { page: registered } = planOffers({ spec }, { offers });
+  assert.ok(!JSON.stringify(registered.rows).includes('base64'));
   assert.throws(() => planOffers({ spec }, { offers }, true), /具体问题/);
   const card = { spec, offerPages: [registered] };
   assert.throws(() => planOffers(card, { page: registered.key }), /原缩略图/);
   assert.throws(() => planOffers(card, { page: registered.key, offers: offers.map(({ thumbnail, ...row }) => row) }));
-  const task = supplierOrder(spec, page.select());
+  const task = assist(offers);
   assert.equal(planOffers(card, { page: registered.key, offers, reason: 'kit contents' }, true).order.logicalRequestId, task.logicalRequestId);
   const answers = ['g2', 'g0', 'g1', 'g0'].map((choice, i) => ({ type: 'choice', name: 'q' + i, choice }));
   const source = example(t, answers.reverse());
   const { attempt_id: id, logical_request_id: logical } = await source.run(task);
   assert.equal(logical, task.logicalRequestId);
-  assert.deepEqual(supplierOrder(spec, page.select().toReversed()), task);
-  const reordered = supplierOrder(spec, offers.toReversed());
+  assert.deepEqual(assist(offers.map((offer, i) => ({ ...offer, position: i + 1 })).reverse()), task);
+  const reordered = assist(offers.toReversed());
   assert.equal(reordered.logicalRequestId, task.logicalRequestId);
   const replay = await decideWithLuna(source.client, reordered, { ...grant, card: { step: 'sourcing' } });
   assert.ok(replay.every((row) => row.ref === id));
@@ -167,16 +160,13 @@ test('offer page binds images and spec, keeps order within each grade and labels
     replay.map(({ key, position }) => [key, position]),
     [['200', 3], ['900', 4], ['300', 2], ['100', 1]]
   );
-  const unconfirmed = supplierOrder(
-    spec,
-    offers.map(({ factory, ...offer }) => offer)
-  );
+  const unconfirmed = assist(offers.map(({ factory, ...offer }) => offer));
   assert.deepEqual(
     readDecision(source.db, unconfirmed, id).map((row) => row.key),
     ['900', '200', '300', '100']
   );
-  assert.throws(() => readDecision(source.db, supplierOrder({ ...spec, version: 2 }, offers), id));
-  assert.throws(() => supplierOrder(spec, [{ offer: '101', thumbnail: 'https://example.com/unbound.jpg' }]));
+  assert.throws(() => readDecision(source.db, assist(offers, undefined, { spec: { ...spec, version: 2 } }), id));
+  assert.throws(() => assist([{ offer: '101', thumbnail: 'https://example.com/unbound.jpg' }]));
   source.db.exec("UPDATE openai_private_payloads SET raw_bytes=x'00'");
   assert.throws(() => readDecision(source.db, task, id), /原始回执/);
 });
@@ -201,7 +191,9 @@ test('an invalid grant, altered model or secret never reaches the wire, private 
   assert.throws(() => new OpenAiClient({ ledger, testMode: true, fetchImpl: globalThis.fetch }));
   await assert.rejects(source.run({ ...task, policy: { authorize: () => false } }), { code: 'NOT_AUTHORIZED' });
   await assert.rejects(source.run({ ...task, policy: { maxRetries: 1 } }));
-  await assert.rejects(source.run({ ...task, request: { ...task.request, model: 'gpt-6.3-astra' } }));
+  for (const change of [{ logicalRequestId: null }, { logicalRequestId: 'foreign' },
+    { task: 'other' }, { request: { ...task.request, model: 'gpt-6.3-astra' } }])
+    await assert.rejects(decideWithLuna(source.client, { ...task, ...change }, grant));
   assert.throws(() => classify([{ key: 'one', input: { api_key: 'forbidden' } }], uses));
   assert.equal(source.calls.length, 0);
   await assert.rejects(source.run(task), { code: 'PENDING_RECOVERY' });
@@ -212,7 +204,7 @@ test('an invalid grant, altered model or secret never reaches the wire, private 
 
 test('empty delta needs no request, repeated keys and impossible wire sizes stop before dispatch', () => {
   assert.equal(classify([], []), null);
-  assert.equal(supplierOrder(spec, []), null);
+  assert.throws(() => assist([]));
   const [row] = classification([item], {});
   assert.throws(() => classify([row, row], uses));
   assert.throws(() => classify([row], ['unknown']));

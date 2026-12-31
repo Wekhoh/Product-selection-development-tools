@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { memoryLedger, saveReceipt } from '../ledger.fixture.mjs';
 import { discoveryTarget, ordinaryPage } from '../receipts.mjs';
-import { cost, costFacts, goodsBound } from '../cost.mjs';
+import { cost, costFacts, goodsBound, scenarioCost } from '../cost.mjs';
 import { catalogDetails, listingMeasurements, restrictionFacts } from './evidence.mjs';
 
 const target = 'B000000001';
@@ -11,25 +11,11 @@ const day = '2026-12-24';
 const us = 'ATVPDKIKX0DER';
 
 function setup(db, rows = {}) {
-  const save = (tool, provider, params, body, observed = day) =>
-    saveReceipt(db, observed, tool, params, body, { provider });
+  const inventory = (items, params = {}) => saveReceipt(db, day, 'asin_list', params, { items });
   const listing = { asin: target, fulfillment: 'FBA', title: 'Large wood tray' };
-  const id = save(
-    'asin_list',
-    'sellersprite',
-    {
-      keyword: 'wood tray',
-      desc: true,
-      orderfield: 'total_units',
-      page: { size: 100, cursor: '0' },
-    },
-    {
-      items: [
-        { ...listing, ...rows.target },
-        { ...listing, asin: peer, ...rows.peer },
-      ],
-    }
-  );
+  const id = inventory([{ ...listing, ...rows.target }, { ...listing, asin: peer, ...rows.peer }], {
+    keyword: 'wood tray', desc: true, orderfield: 'total_units', page: { size: 100, cursor: '0' },
+  });
   const page = ordinaryPage(db, id);
   const state = {
     asin: target,
@@ -41,13 +27,16 @@ function setup(db, rows = {}) {
     packaging: [peer],
     packagingChoices: [{ asin: peer, text: 'wood tray', reason: 'Same wood, dimensions and one-piece kit' }],
   };
-  const amazon = (endpoint, parameters, body, observed) =>
-    save('sp_api_read_only', 'sp_api', { endpoint, parameters: { ...parameters, marketplaceIds: [us] } }, body, observed);
+  const amazon = (endpoint, parameters, body, observed = day) =>
+    saveReceipt(db, observed, 'sp_api_read_only', { endpoint, parameters: { ...parameters, marketplaceIds: [us] } },
+      body, { provider: 'sp_api' });
   const catalog = (asin, body, observed) =>
     amazon('catalogItems_getCatalogItem', { asin }, { asin, ...body }, observed);
   const batch = (identifiers, items) =>
     amazon('catalogItems_searchCatalogItems', { identifiersType: 'ASIN', identifiers }, { items });
-  return { state, catalog, batch, amazon, save };
+  const read = (id, extra, card = state) => costFacts(db, { asin: target, catalog: id, ...extra }, card);
+  const fromTarget = (body, extra) => read(catalog(target, body), extra);
+  return { state, catalog, batch, amazon, inventory, read, fromTarget };
 }
 
 const cm = (value) => ({ unit: 'centimeters', value });
@@ -112,11 +101,11 @@ test('current and legacy item dimensions check the listing, but only complete re
 
 test('the US retail box for a rack stays fixed regardless of an oversized factory carton', () => {
   using db = memoryLedger();
-  const { state, catalog } = setup(db);
-  const terms = { asin: target, catalog: catalog(target, { attributes: attributes(1.6) }) };
-  const expected = costFacts(db, terms, state);
+  const { catalog, read } = setup(db);
+  const id = catalog(target, { attributes: attributes(1.6) });
+  const expected = read(id);
   assert.equal(expected.package.source, 'sp_api_catalog');
-  assert.deepEqual(costFacts(db, { ...terms, package: { source: '1688', kg: 8, cm: [80, 28, 18] } }, state), expected);
+  assert.deepEqual(read(id, { package: { source: '1688', kg: 8, cm: [80, 28, 18] } }), expected);
 });
 
 const woodTray = {
@@ -130,22 +119,24 @@ const woodTray = {
 test('printed net weight checks the actual parcel, FBA bracket and exact margin before and after pricing', () => {
   using db = memoryLedger();
   function read(kg, weight, net) {
-    const { state, catalog } = setup(db, { target: { weight } });
+    const { fromTarget } = setup(db, { target: { weight } });
     const attributes = {
       item_package_dimensions: [{ length: cm(22), width: cm(14), height: cm(5) }],
       item_package_weight: [{ unit: 'kilograms', value: kg }],
       item_weight: net ? [{ unit: 'grams', value: net }] : [],
     };
-    return { ...costFacts(db, { asin: target, catalog: catalog(target, { attributes }) }, state), ...woodTray };
+    return { ...fromTarget({ attributes }), ...woodTray };
   }
   const facts = read(0.789, '1.74 lb');
   assert.deepEqual(facts.weightConflict.itemWeight, { value: '1.74', unit: 'lb' });
   assert.deepEqual(facts.package.weight, { value: '0.789', unit: 'kilograms' });
-  const bound = goodsBound(50, facts);
+  const estimate = scenarioCost({ saleUsd: 50 }, facts);
+  const bound = estimate();
   assert.equal(bound.meetsFloor, true);
   assert.equal(bound.weightConflict.feesChanged, true);
-  assert.equal(cost(50, 35, facts).basis.headhaul.actualKg, 0.789);
-  const crossing = cost(50, bound.maxGoodsCnyPerSet - 0.001, facts);
+  assert.equal(estimate({ goodsCnyPerSet: 35 }).basis.headhaul.actualKg, 0.789);
+  assert.deepEqual(estimate({ goodsCnyPerSet: 0 }).missing, ['goodsCnyPerSet']);
+  const crossing = estimate({ goodsCnyPerSet: bound.maxGoodsCnyPerSet - 0.001 });
   assert.equal(crossing.weightConflict.floorChanged, true);
   assert.deepEqual(crossing.missing, ['weightConflict']);
   const cliff = goodsBound(50, read(0.45359237, '454 g'));
@@ -159,11 +150,12 @@ test('printed net weight checks the actual parcel, FBA bracket and exact margin 
 
 test('a conflicting child size or incomplete package projections cannot price the locked size', () => {
   using db = memoryLedger();
-  const { state, catalog } = setup(db, { target: { sku: 'Color: White | Size: King' }, peer: { sku: 'Size: Queen' } });
-  const read = (body, extra) => costFacts(db, { asin: target, catalog: catalog(target, body), ...extra }, state);
+  const { state, catalog, fromTarget } = setup(db, {
+    target: { sku: 'Color: White | Size: King' }, peer: { sku: 'Size: Queen' },
+  });
   const size = (value) => ({ attributes: { ...attributes(1), size: [{ value }] } });
-  assert.equal(read(size('King')).package.kg, 1);
-  assert.equal(read(size('Queen')).package, null);
+  assert.equal(fromTarget(size('King')).package.kg, 1);
+  assert.equal(fromTarget(size('Queen')).package, null);
   const bySize = size => catalogDetails(db, state, catalog(target, {
     summaries: [{ size, marketplaceId: us }, { size: 'Other', marketplaceId: 'OTHER' }],
     attributes: { included_components: [{ value: 'tray and rack' }] },
@@ -173,9 +165,9 @@ test('a conflicting child size or incomplete package projections cannot price th
   assert.equal(wrong.included_components, undefined);
   assert.equal(wrong.status, 'size_mismatch');
   assert.deepEqual(bySize('King').included_components, ['tray and rack']);
-  const otherSize = read({}, { packageAsin: peer, peerCatalog: catalog(peer, { attributes: attributes(1) }) });
+  const otherSize = fromTarget({}, { packageAsin: peer, peerCatalog: catalog(peer, { attributes: attributes(1) }) });
   assert.equal(otherSize.package, null);
-  const split = read({
+  const split = fromTarget({
     dimensions: [{ package: { length: cm(30), width: cm(20) } }],
     attributes: { item_package_dimensions: [{ height: cm(5) }], item_package_weight: [{ value: 1, unit: 'kg' }] },
   });
@@ -184,11 +176,10 @@ test('a conflicting child size or incomplete package projections cannot price th
 
 test('same-child net weight is a separate fee sensitivity, never a substitute for a missing package', () => {
   using db = memoryLedger();
-  const { state, catalog } = setup(db);
+  const { fromTarget } = setup(db);
   const weight = (value) => ({ value, unit: 'grams' });
   const box = { length: cm(22), width: cm(14), height: cm(5), weight: weight(350) };
-  const read = (body) => costFacts(db, { asin: target, catalog: catalog(target, body) }, state);
-  const conflict = read({
+  const conflict = fromTarget({
     dimensions: [{ marketplaceId: us, package: box, item: { weight: weight(800) } }],
     attributes: { item_weight: [{ marketplace_id: 'OTHER', ...weight(9000) }] },
   });
@@ -203,18 +194,17 @@ test('same-child net weight is a separate fee sensitivity, never a substitute fo
   assert.ok(sensitivity.fees.fulfillmentUsd > nominal.fees.fulfillmentUsd);
   assert.ok(sensitivity.fees.headhaulUsd > nominal.fees.headhaulUsd);
   const item = { item_weight: [weight(800)] };
-  assert.equal(read({ attributes: item }).package, null);
-  const volumetric = read({ attributes: { ...attributes(0.35), ...item } });
+  assert.equal(fromTarget({ attributes: item }).package, null);
+  const volumetric = fromTarget({ attributes: { ...attributes(0.35), ...item } });
   assert.equal(volumetric.weightConflict.itemKg, 0.8);
   assert.deepEqual(quote(volumetric.package).fees, quote(volumetric.alternativePackage).fees);
-  assert.equal(read({ attributes: { ...attributes(0.8), ...item } }).weightConflict, undefined);
+  assert.equal(fromTarget({ attributes: { ...attributes(0.8), ...item } }).weightConflict, undefined);
 });
 
 test('the official retail package takes priority and stale or conflicting units cannot pass as listing fallbacks', () => {
   using db = memoryLedger();
-  const { state, catalog } = setup(db, { target: { pkgDimensions: '6 x 6 x 1.6 inches', pkgWeight: '0.18 pounds' } });
+  const { read, catalog } = setup(db, { target: { pkgDimensions: '6 x 6 x 1.6 inches', pkgWeight: '0.18 pounds' } });
   const official = { attributes: attributes(1.501) };
-  const read = (id, options) => costFacts(db, { asin: target, catalog: id, ...options }, state);
   const valid = read(catalog(target, official));
   assert.deepEqual(valid.package.cm, [19.2024, 24.1046, 25.5016]);
   assert.equal(valid.package.kg, 1.501);
@@ -243,43 +233,33 @@ test('the official retail package takes priority and stale or conflicting units 
 
 test('package counts follow the locked set, with separate units for a box and its contents', () => {
   using db = memoryLedger();
-  const { state, catalog } = setup(db, { target: { pkgDimensions: '6 x 6 x 1 in', pkgWeight: '1 lb' } });
+  const { state, fromTarget } = setup(db, { target: { pkgDimensions: '6 x 6 x 1 in', pkgWeight: '1 lb' } });
   state.spec.components[0].perSet = 2;
-  const box = (items) =>
-    catalog(target, {
-      attributes: { ...attributes(0.4), number_of_items: [{ value: items }], item_package_quantity: [{ value: 1 }] },
-    });
-  const read = (id) => costFacts(db, { asin: target, catalog: id }, state).package;
-  assert.equal(read(box(1)), null);
-  assert.equal(read(box(2)).kg, 0.4);
+  const box = (items) => fromTarget({
+    attributes: { ...attributes(0.4), number_of_items: [{ value: items }], item_package_quantity: [{ value: 1 }] },
+  }).package;
+  assert.equal(box(1), null);
+  assert.equal(box(2).kg, 0.4);
   state.spec.components.push({ id: 'stand', perSet: 1 });
   state.spec.catalogCounts = { items: 1, packages: 1, text: 'wood tray', reason: 'one assembled kit' };
-  assert.equal(read(box(1)).kg, 0.4);
-  assert.equal(read(box(3)), null);
+  assert.equal(box(1).kg, 0.4);
+  assert.equal(box(3), null);
   delete state.spec.catalogCounts.items;
-  assert.equal(read(box(undefined)).kg, 0.4);
-  assert.equal(read(box(3)), null);
+  assert.equal(box(undefined).kg, 0.4);
+  assert.equal(box(3), null);
   state.spec.catalogCounts.text = 'another product';
-  assert.throws(() => read(box(1)), /件数/);
+  assert.throws(() => box(1), /件数/);
 });
 
 test('read the original discovery package, then prefer a documented owner measurement for this set', () => {
   using db = memoryLedger();
-  const { state, catalog, save } = setup(db);
-  const id = save(
-    'asin_list',
-    'sellersprite',
-    {},
-    {
-      items: [{ ...state.target, pkgDimensions: '6 x 6 x 1.6 inches', pkgWeight: '0.18 pounds' }],
-    }
-  );
+  const { state, catalog, inventory, read } = setup(db);
+  const id = inventory([{ ...state.target, pkgDimensions: '6 x 6 x 1.6 inches', pkgWeight: '0.18 pounds' }]);
   const { ref, row } = discoveryTarget(db, id, target);
   state.origin = ref;
   state.target = row;
-  const terms = { asin: target, catalog: catalog(target, {}) };
-  const read = (extra) => costFacts(db, { ...terms, ...extra }, state);
-  const fromPage = read();
+  const empty = catalog(target, {});
+  const fromPage = read(empty);
   assert.equal(fromPage.package?.kg, 0.0816466266);
   assert.equal(fromPage.package.evidence.id, id);
   const sample = {
@@ -289,32 +269,18 @@ test('read the original discovery package, then prefer a documented owner measur
     cm: [16, 15, 4],
     kg: 0.09,
   };
-  assert.equal(read({ package: sample, catalog: catalog(target, { attributes: attributes(1.501) }) }).package.kg, 0.09);
+  assert.equal(read(catalog(target, { attributes: attributes(1.501) }), { package: sample }).package.kg, 0.09);
   for (const change of [{ asin: peer }, { evidence: null }, { kg: 0 }, { cm: [1, 2] }, { version: 1 }])
-    assert.throws(() => read({ package: { ...sample, ...change } }), /实测/);
+    assert.throws(() => read(empty, { package: { ...sample, ...change } }), /实测/);
   state.origin = { ...ref, hash: 'wrong' };
-  assert.throws(() => read(), /发现/);
+  assert.throws(() => read(empty), /发现/);
 
   state.target = { asin: target, title: 'Large wood tray' };
-  const other = save(
-    'asin_list',
-    'sellersprite',
-    {},
-    {
-      items: [
-        state.target,
-        {
-          asin: peer,
-          title: 'Large wood tray',
-          fulfillment: 'FBA',
-          pkgDimensions: '16 x 15 x 4 cm',
-          pkgWeight: '95 g',
-        },
-      ],
-    }
-  );
+  const other = inventory([state.target, {
+    ...state.target, asin: peer, fulfillment: 'FBA', pkgDimensions: '16 x 15 x 4 cm', pkgWeight: '95 g',
+  }]);
   state.origin = discoveryTarget(db, other, target).ref;
-  const matched = read({ packageAsin: peer, peerCatalog: catalog(peer, {}) }).package;
+  const matched = read(empty, { packageAsin: peer, peerCatalog: catalog(peer, {}) }).package;
   assert.equal(matched.source, 'matched_peer');
   assert.equal(matched.evidence.id, other);
   assert.equal(matched.kg, 0.095);
@@ -322,10 +288,9 @@ test('read the original discovery package, then prefer a documented owner measur
 
 test('one approved physical peer is joined by requested ASIN even in an unordered batch', () => {
   using db = memoryLedger();
-  const { state, batch, catalog } = setup(db, { target: { pkgWeight: '9 pounds' } });
+  const { state, batch, catalog, read: costFrom } = setup(db, { target: { pkgWeight: '9 pounds' } });
+  const empty = catalog(target, {});
   const options = {
-    asin: target,
-    catalog: catalog(target, {}),
     packageAsin: peer,
     peerCatalog: batch(
       [peer, 'B000000003'],
@@ -335,7 +300,7 @@ test('one approved physical peer is joined by requested ASIN even in an unordere
       ]
     ),
   };
-  const read = (input, card) => costFacts(db, { ...options, ...input }, { ...state, ...card });
+  const read = (input, card) => costFrom(empty, { ...options, ...input }, { ...state, ...card });
   const valid = read();
   assert.equal(valid.package.asin, peer);
   assert.equal(valid.package.kg, 0.54);
@@ -365,21 +330,15 @@ test('a peer needs an actual FBA listing and complete same-child measurements wi
     [{ fulfillment: 'FBM' }, null],
   ]) {
     using db = memoryLedger();
-    const { state, catalog } = setup(db, {
+    const { catalog, fromTarget } = setup(db, {
       target: { pkgWeight: '0.18 pounds' },
       peer: { pkgDimensions: '16.5 x 11.3 x 4.7 inches', pkgWeight: '2.95 pounds', ...changes },
     });
-    const facts = costFacts(
-      db,
-      {
-        asin: target,
-        catalog: catalog(target, {}),
-        packageAsin: peer,
-        peerCatalog: catalog(peer, {}),
-        package: { asin: target, source: '1688', cm: [11, 11, 11], kg: 0.18 },
-      },
-      state
-    );
+    const facts = fromTarget({}, {
+      packageAsin: peer,
+      peerCatalog: catalog(peer, {}),
+      package: { asin: target, source: '1688', cm: [11, 11, 11], kg: 0.18 },
+    });
     assert.equal(facts.package?.kg ?? null, expected);
   }
 });

@@ -1,6 +1,6 @@
 // Read-only subset of the workbench. Comparisons live only in the current document.
 const paths = {
-  check: 'm4 12 5 5L20 6',
+  copy: 'M8 8h12v13H8zM15 5V3H3v13h2',
   down: 'm6 9 6 6 6-6',
   next: 'm9 5 7 7-7 7',
   back: 'm15 5-7 7 7 7',
@@ -91,9 +91,8 @@ function readerLinks(item, grid, count) {
     queueMicrotask(() => link.click());
   }
 }
-function copy(name, value, small = false) {
+function copy(name, text, small = false) {
   const button = btn('takeText' + (small ? ' smallCopy' : ''), '', async () => {
-    const text = typeof value === 'function' ? value() : value;
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -116,9 +115,7 @@ function copy(name, value, small = false) {
   });
   button.title = '复制' + name;
   button.setAttribute('aria-label', button.title);
-  const glyph = icon('check', 16);
-  glyph.querySelector('path').setAttribute('d', 'M8 8h12v13H8zM15 5V3H3v13h2');
-  button.append(glyph);
+  button.append(icon('copy', 16));
   if (!small) button.append(button.title);
   return button;
 }
@@ -164,27 +161,13 @@ export async function loadCatalog() {
       el('p', '', '暂时无法读取本机报告。请检查连接后重试。'),
       btn('journalRetry', '重新读取', () => location.reload()),
     );
-    return { books: [], cards: [], unavailable: true };
+    return { books: [], unavailable: true };
   }
   const { batches, previews, issues } = catalog;
   status.replaceChildren(...issues.map((message) => el('p', '', message)));
   status.hidden = !issues.length;
-  const counts = new Map(),
-    ordinal = new Map();
-  for (const { date } of [...batches, ...previews]) counts.set(date, (counts.get(date) || 0) + 1);
-  const books = [...batches, ...previews]
-    .toSorted((a, b) => b.date.localeCompare(a.date))
-    .map((batch) => {
-      const { id, date } = batch;
-      const number = (ordinal.get(date) || 0) + 1;
-      ordinal.set(date, number);
-      const suffix = counts.get(date) > 1 ? ' · ' + number + '/' + counts.get(date) : '';
-      const displayDate = date + suffix;
-      const cards = batch.cards.map((card) => ({ ...card, batch: id, date, displayDate }));
-      return { ...batch, displayDate, suffix, cards };
-    });
-  const cards = books.flatMap((book) => book.cards);
-  return { books, cards, previews: catalog.previews, live: catalog.live };
+  // The loopback server exposes one current snapshot, either preview or registered.
+  return { books: [...batches, ...previews], live: catalog.live };
 }
 
 // Displayed ranges are ordered by the first endpoint, never treating missing

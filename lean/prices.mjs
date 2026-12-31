@@ -9,7 +9,7 @@ const usd = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
 const iso = (time) => new Date(time).toISOString().slice(0, 10);
 const dayMs = 86400000;
 const isTruncated = (body) => coverageIssue(body) === 'truncated';
-const listingAge = (row, asOf) => days(evidenceDay(row?.availableDate), asOf);
+export const listingAge = (row, asOf) => days(evidenceDay(row?.availableDate), asOf);
 export const matureForPricing = (row, asOf) => listingAge(row, asOf) > limits.newcomer_max_age_days;
 
 function center(values, value) {
@@ -90,22 +90,24 @@ export function priceHistory(listing, body, asOf, temporary = false) {
     const day = iso(ms);
     if (day <= asOf && (!events.has(day) || events.get(day).ms < ms)) events.set(day, { index, ms });
   }
-  const start = iso(Date.parse(asOf) - Math.min(age, limits.pricing_history_days - 1) * dayMs);
-  const windowDays = days(start, asOf) + 1;
+  const windowDays = Math.min(age + 1, limits.pricing_history_days);
+  const start = iso(Date.parse(asOf) - (windowDays - 1) * dayMs);
+  const recentStart = iso(Date.parse(asOf) - (limits.pricing_recent_days - 1) * dayMs);
   const dates = [...events.keys()].sort();
   const last = dates.at(-1);
   if (!last) return null;
+  const opening = events.get(dates.findLast((day) => day <= start));
+  const end = Date.parse(last);
   const truncated = isTruncated(body);
   const snapshots = [];
   for (const key of ['buybox', 'price']) {
     if (!aligned[key]) continue;
     let daily = [];
-    let current = events.get(dates.findLast((day) => day < start));
-    for (let time = Date.parse(start); time <= Date.parse(last); time += dayMs) {
+    let point;
+    for (let time = Date.parse(start); time <= end; time += dayMs) {
       const day = iso(time);
-      current = events.get(day) ?? current;
-      if (current == null) continue;
-      const point = effective(aligned, current.index, key);
+      const event = day === start ? opening : events.get(day);
+      if (event) point = effective(aligned, event.index, key);
       if (point) daily.push({ day, ...point });
     }
     // A contemporaneous quote may confirm the tail, never fill an absent history.
@@ -119,7 +121,8 @@ export function priceHistory(listing, body, asOf, temporary = false) {
     const boundsUsd = !truncated && missingDays ? medianBounds(daily, windowDays) : null;
     const recovered = boundsUsd != null && boundsUsd[0] === boundsUsd[1];
     const reliable = !truncated && ((spans && !missingDays) || recovered);
-    const recent = daily.filter((row) => days(row.day, asOf) < limits.pricing_recent_days);
+    const recent = daily.filter((row) => row.day >= recentStart);
+    const pricingDays = reliable ? center(daily, (row) => row.net) : [];
     snapshots.push({
       key,
       reliable,
@@ -130,8 +133,8 @@ export function priceHistory(listing, body, asOf, temporary = false) {
       from: daily[0]?.day,
       through: daily.at(-1)?.day,
       count: daily.length,
-      medianUsd: reliable ? median(daily.map((row) => row.net)) : null,
-      pricingDays: reliable ? center(daily, (row) => row.net) : [],
+      medianUsd: median(pricingDays.map((row) => row.net)),
+      pricingDays,
       recentUsd: median(recent.map((row) => row.net)),
       recentDays: recent.length,
       couponHistory: daily.some((row) => row.coupon) ? 'observed' :
@@ -205,7 +208,7 @@ export function purchaseEvidence(row, asOf) {
 const byId = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const byTier = (a, b) => Number(a.tier === 'different') - Number(b.tier === 'different');
 const purchaseFloor = (row) => row.demand.source === 'representative_variant' ? 0 : row.demand.units;
-const byParent = (a, b) => byTier(a.row, b.row) || byId(a.key, b.key);
+const hasSlot = (used, asin) => used.has(asin) || used.size < limits.pricing_competitor_limit;
 
 // Peer history is sampled independently of today's quoted prices. Keep the
 // full observed range, including children without demand or price evidence.
@@ -248,7 +251,6 @@ export function pricePlan(target, comparables, asOf, { checked = new Set(), lock
     observed.parents.push(sample);
     observed.count++;
     observed[sample.band]++;
-    const key = digest([target.asin, parent]);
     // Extra pages still count for observed prices and the all-new test.
     // Once history is opened they cannot replace even an unpriced sibling.
     const qualified = siblings
@@ -259,30 +261,27 @@ export function pricePlan(target, comparables, asOf, { checked = new Set(), lock
       .filter((row) => row.demand?.units >= limits.zombie_min_monthly_sales)
       .sort((a, b) => byTier(a, b) || purchaseFloor(b) - purchaseFloor(a) ||
         Number(b.bestSellingVariant === true) - Number(a.bestSellingVariant === true) || byId(a.asin, b.asin))[0];
-    if (first) candidates.push({ row: first, key });
+    if (first) candidates.push({ row: first, key: digest([target.asin, parent]) });
     for (const row of qualified)
-      if (!row.demand && row.asin !== parent && (!first || byTier(row, first) < 0)) gaps.push({ row, key });
+      if (!row.demand && row.asin !== parent && (!first || byTier(row, first) < 0)) gaps.push(row);
   }
   // A correction can remove a bad match, never refund its history slot.
-  let remaining = limits.pricing_competitor_limit - checked.size;
-  const drawn = [];
-  for (const candidate of candidates.sort(byParent)) {
-    if (!checked.has(candidate.row.asin)) {
-      if (remaining <= 0) continue;
-      remaining--;
-    }
-    drawn.push(candidate);
-    if (drawn.length === limits.pricing_competitor_limit) break;
+  const used = new Set(checked);
+  const selected = [];
+  candidates.sort((a, b) => byTier(a.row, b.row) || byId(a.key, b.key));
+  for (const { row } of candidates) {
+    if (!hasSlot(used, row.asin)) continue;
+    used.add(row.asin);
+    selected.push(row);
+    if (selected.length === limits.pricing_competitor_limit) break;
   }
-  const selected = drawn.map(({ row }) => row);
-  // No colour completion or filling spare slots. A single read must be
-  // able to add a first peer, a first direct peer or an independent check.
+  // At a full draw only the first direct peer can matter. It always
+  // precedes the alternatives, regardless of the within-tier order.
   const direct = selected.some((row) => row.tier === 'direct');
   const sifCandidates = checked.size ? [] : gaps
-    .filter(({ row }) => !selected.length || (!direct && row.tier === 'direct') ||
+    .filter((row) => !selected.length || (!direct && row.tier === 'direct') ||
       (selected.length === 1 && row.parent !== selected[0].parent && byTier(row, selected[0]) <= 0))
-    .filter((gap) => drawn.length < limits.pricing_competitor_limit || byParent(gap, drawn.at(-1)) <= 0)
-    .map(({ row }) => row.asin);
+    .map((row) => row.asin);
   const own = purchaseEvidence(target, asOf);
   const conversion = target.conversion;
   // The discovery rule allows a positive conversion share on the target.
@@ -335,20 +334,18 @@ export function scenarios(target, peers) {
 // A recorded request takes precedence over a stale answer, including while
 // the provider has yet to return. The original request defines its child.
 function trackedPrices(db, asOf, reads) {
-  const byAsin = new Map();
-  for (const entry of reads ?? []) {
-    if (entry.tool !== 'keepa_trend') continue;
-    const row = db
-      .prepare(`SELECT normalized_params_json, status FROM api_request_ledger
-      WHERE rowid=? AND provider='sellersprite' AND marketplace='US' AND tool_name='keepa_trend'
-      AND observation_cutoff_date=?`)
-      .get(entry.id, asOf);
-    if (!row) throw Error('历史价登记与观察日不符');
-    const { asin } = JSON.parse(row.normalized_params_json);
+  const ids = (reads ?? []).filter(r => r.tool === 'keepa_trend').map(r => r.id);
+  if (!ids.length) return new Map();
+  const rows = db.prepare(`SELECT i.key, r.normalized_params_json params, r.status
+    FROM json_each(?) i LEFT JOIN api_request_ledger r ON r.rowid=i.value
+    AND r.provider='sellersprite' AND r.marketplace='US' AND r.tool_name='keepa_trend'
+    AND r.observation_cutoff_date=? ORDER BY i.key`).all(JSON.stringify(ids), asOf);
+  return new Map(rows.map(({ key, params, status }) => {
+    if (!params) throw Error('历史价登记与观察日不符');
+    const { asin } = JSON.parse(params);
     if (!asin) throw Error('历史价请求缺子体');
-    byAsin.set(asin, { id: entry.id, status: row.status });
-  }
-  return byAsin;
+    return [asin, { id: ids[key], status }];
+  }));
 }
 
 export function historyOpened(db, ref) {
@@ -366,14 +363,19 @@ export function peerHistoryAllowed(db, card, child) {
   const tracked = trackedPrices(db, card.asOf, card.reads);
   const checked = checkedPeers(db, card.asin, tracked, card.peerRecords);
   // The purchase exception (no history child) must precede the first look.
-  return child == null ? !checked.size : checked.has(child) || checked.size < limits.pricing_competitor_limit;
+  return child == null ? !checked.size : hasSlot(checked, child);
 }
 
-export function priceFromOriginals(db, target, comparables, asOf, records = {}, reads, { draw, peerRecords } = {}) {
+export function priceFromOriginals(db, target, comparables, asOf, records = {}, reads,
+  { draw, fixed, peerRecords, purchaseResolved } = {}) {
   const tracked = trackedPrices(db, asOf, reads);
   const checked = checkedPeers(db, target.asin, tracked, peerRecords);
-  const locked = checked.size && draw ? new Set(draw) : null;
+  const locked = draw && (fixed || checked.size) ? new Set(draw) : null;
   const plan = pricePlan(target, comparables, asOf, { checked, locked });
+  // A same-day receipt supplied directly is still a first look at that peer.
+  const sifCandidates = purchaseResolved ? [] : plan.sifCandidates;
+  if (sifCandidates.length && plan.selected.some(row => records[row.asin]))
+    throw Error('先核会改变取样的购买档位，再复用竞品历史');
   const read = (row) => {
     const entry = tracked.get(row.asin);
     const id = entry?.id ?? records[row.asin] ?? peerRecords?.[row.asin];
@@ -405,7 +407,6 @@ export function priceFromOriginals(db, target, comparables, asOf, records = {}, 
   const missing = [self, ...peers].filter((row) => row && row.usd == null).map((row) => row.asin);
   const result = scenarios(self, peers);
   const status = result.options.length ? 'qualified' : missing.length || !self ? 'unknown' : 'below';
-  const sifCandidates = peers.some((p) => historyOpened(db, p.ref)) ? [] : plan.sifCandidates;
   return { ...result, status, temporary: plan.allNew, observed: plan.observed, sifCandidates, missing };
 }
 

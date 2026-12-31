@@ -1,4 +1,4 @@
-import { J, X, known } from './common.js';
+import { J, X } from './common.js';
 
 const { el, icon, btn, jump } = J;
 export const target = (c, section = 'summary') => `#p${c.n}-${section}`;
@@ -14,51 +14,6 @@ export function value(c, key) {
   if (key === 'order') return c.order ? c.order + ' 套' : '—';
   if (key === 'rights') return c.rights.status;
   return c[key] ?? '—';
-}
-export function comparisonFields(cards, keys) {
-  const titles = { take: '广告前每套贡献', earn: '扣广告后每套贡献', bid: '搜索词建议竞价' };
-  const sampleSales = c => {
-    if (!known(c.demand)) return '—';
-    const basis = '小类 ';
-    const days = known(c.days) ? ' / ' + c.days + ' 天' : ' · 周期待核';
-    return basis + c.demand + ' 件' + days;
-  };
-  const fields = [];
-  for (const key of keys) {
-    const [name, section] = metrics[key];
-    const read = key === 'demand' ? sampleSales : c => value(c, key);
-    fields.push({ key, name: titles[key] || name, section, read });
-    if (key !== 'cost') continue;
-    for (const [id, label] of [['orderAlert', '下单前核查'], ['checkoutMoney', '首批预计']]) {
-      if (cards.some(c => c[id])) fields.push({ key: id, name: label, section: 'sample', read: c => c[id] });
-    }
-  }
-  return fields;
-}
-// Retain common risks and incomplete values in both kinds of comparison.
-export function comparisonTable(cards, { diff, corner, header }) {
-  const heads = [corner, ...cards.map(header)];
-  for (const th of heads) th.scope = 'col';
-  const body = el('tbody');
-  const table = element('table', 'rMatrix',
-    element('thead', '', element('tr', '', heads)), body);
-  let skipped = 0;
-  function row(name, read, section, cls = '', keep = false) {
-    const values = cards.map(c => typeof read === 'function' ? read(c) : c[read]);
-    const critical = ['before', 'after', 'risk', 'review', 'sample', 'missing'].includes(section);
-    if (diff && !keep && !critical && new Set(values).size === 1 && known(values[0]) && !/待核|未知|未列|未确认/.test(values[0])) {
-      skipped++;
-      return;
-    }
-    const heading = el('th', '', name);
-    heading.scope = 'row';
-    const cells = cards.map((c, i) => {
-      const part = typeof section === 'function' ? section(c) : section;
-      return element('td', '', jump(values[i] ?? '—', target(c, part), ''));
-    });
-    body.append(element('tr', cls, heading, cells));
-  }
-  return { table, row, get skipped() { return skipped; } };
 }
 export function element(tag, cls, ...children) {
   const node = el(tag, cls);
@@ -78,8 +33,8 @@ export function external(label, url, cls = 'rLink') {
   a.append(el('span', 'out', '↗'));
   return a;
 }
-export function select(label, options, current, change, className = 'rSelect') {
-  const input = el('select', className);
+export function select(label, options, current, change) {
+  const input = el('select', 'rSelect');
   input.setAttribute('aria-label', label);
   for (const [key, name] of options) input.add(new Option(name, key));
   input.value = String(current);
