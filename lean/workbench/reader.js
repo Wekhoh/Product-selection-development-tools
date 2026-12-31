@@ -15,7 +15,7 @@ function chapterFor(key) {
   if (Object.hasOwn(chapters, name)) return name;
   return Object.keys(routes).find(group => routes[group].includes(key)) ?? 'summary';
 }
-function controls(ctx, c, key, chapter, queue) {
+function controls(ctx, c, key, queue) {
   const { cards, state: s, choose } = ctx;
   const selected = s.selected.includes(c.uid);
   const pick = btn(selected ? 'rSecondary' : 'rPrimary', selected ? '已加入本批' : '＋ 本批对比', () => choose(c));
@@ -25,11 +25,12 @@ function controls(ctx, c, key, chapter, queue) {
     ctx.go(target(cards[n - 1], key));
   });
   chooser.title = c.title;
-  const title = box('currentName', chooser, el('small', c.rights.flagged ? 'riskText' : c.tags ? 'gradeText' : '', c.tags || c.en || c.variant));
+  const title = box('currentName', chooser, el('small', c.rights.flagged ? 'riskText' : c.tags ? 'gradeText' : '', c.tags || c.en || c.title));
   const prevNext = pickGroup(queue, c, row => target(row, key), queue.length < cards.length ? '所选 ' : '');
   const quick = box('readQuick', link(c, 'money', '广告前 ' + c.pre), link(c, 'score', '得分 ' + c.scored));
-  const menu = box('rActions', pick);
-  const bar = box('rWrap currentBar', photo(c), title, prevNext, quick, menu);
+  return box('currentStrip', box('rWrap currentBar', photo(c), title, prevNext, quick, box('rActions', pick)));
+}
+function chapterTabs(c, chapter) {
   const tabs = element('nav', 'rWrap rTabs');
   tabs.setAttribute('aria-label', '商品详情章节');
   for (const [id, title] of Object.entries(chapters)) {
@@ -37,7 +38,7 @@ function controls(ctx, c, key, chapter, queue) {
     if (id === chapter) tab.setAttribute('aria-current', 'page');
     tabs.append(tab);
   }
-  return [box('currentStrip', bar), tabs];
+  return tabs;
 }
 
 function navigation(c, isDetail, s, pairView, count) {
@@ -76,10 +77,10 @@ export function mountReader({ books }, view) {
       batch ? external('原始报告',batch.report,'rPrimary') : jump('查看当前报告', '/', 'rPrimary')));
     return;
   }
-  document.querySelector('.edition').replaceChildren(batch.displayDate, external('原始报告', batch.report, ''));
+  document.querySelector('.edition').replaceChildren(batch.date, external('原始报告', batch.report, ''));
   const cards = batch.cards;
   const s = { selected: [], view: 0, filter: '', sort: '', direction: -1 };
-  let current, last, reading, list = [];
+  let current, currentKey, reading, list = [];
   const redraw = () => render(false);
   const choose = c => {
     const old = s.selected;
@@ -93,7 +94,8 @@ export function mountReader({ books }, view) {
     });
     if (reading) {
       s.paired = s.paired && s.selected.length > 1 && s.selected.includes(current.uid);
-      repaintControls();
+      document.querySelector('.currentStrip')?.replaceWith(controls(ctx, current, currentKey, queue()));
+      navigation(current, true, s, false, cards.length);
     } else redraw();
   };
   const ctx = { cards, countText:batch.countText, state: s, redraw, choose, go: view.go };
@@ -102,11 +104,6 @@ export function mountReader({ books }, view) {
     if (s.paired && selected.includes(current)) return [selected.find(row => row.uid === s.base), ...selected.filter(row => row.uid !== s.base)].filter(Boolean);
     return list.includes(current) ? list : cards;
   };
-  function repaintControls() {
-    const [bar] = controls(ctx, current, last.key, last.chapter, queue());
-    document.querySelector('.currentStrip')?.replaceWith(bar);
-    navigation(current, true, s, false, cards.length);
-  }
   function render(routed = true) {
     const hash = location.hash || '#focus1';
     const route = /^#(focus|pair|p)(\d+)(?:-([a-z0-9-]+))?$/.exec(hash);
@@ -131,7 +128,7 @@ export function mountReader({ books }, view) {
     if (!isDetail) s.paired = pairView;
     if (s.selected.length < 2) s.paired = false;
     if (isDetail) s.last = hash;
-    last = { key, chapter };
+    currentKey = key;
     navigation(c, isDetail, s, pairView, cards.length);
     if (!isDetail) {
       root.replaceChildren(pairView ? pair(ctx, c) : board(ctx, c, list));
@@ -156,7 +153,7 @@ export function mountReader({ books }, view) {
       part.append(box('rEmpty', el('p', '', '这款商品暂时无法打开。请刷新批次，或回到原卡核对。'),
         btn('rPrimary', '重新读取', () => location.reload()), external('查看原卡', c.origin)));
     }
-    root.replaceChildren(...controls(ctx, c, key, chapter, group), part);
+    root.replaceChildren(controls(ctx, c, key, group), chapterTabs(c, chapter), part);
     const tab = root.querySelector('.rTabs [aria-current]');
     tab.parentElement.scrollLeft = tab.offsetLeft - tab.parentElement.offsetWidth / 2;
     const spot = part.querySelector('[data-location]');

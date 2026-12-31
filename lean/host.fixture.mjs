@@ -23,25 +23,59 @@ bind('./receipts.mjs', `
   export const sharedLedger = () => new DatabaseSync(ledgerFile(), { readOnly: true });`);
 bind('./local-mcp.mjs', 'export const connectLocalMcp = (...args) => globalThis.connect(...args)');
 registerHooks({
+  load(url, context, next) {
+    const result = next(url, context);
+    if (url !== new URL('./browser.mjs', import.meta.url).href) return result;
+    // Keep the real tab, login and single-use proof checks. Substitute only I/O.
+    const source = result.source.toString();
+    assert.match(source, /await useBrowser\(binding,/);
+    return { ...result, source: source.replace('await useBrowser(binding,', 'await globalThis.inspectTab(binding,') };
+  },
   resolve(specifier, context, next) {
     const result = next(specifier, context);
     return bindings.has(result.url) ? { url: bindings.get(result.url), shortCircuit: true } : result;
   },
 });
 
-const { memoryLedger, saveReceipt } = await import('./ledger.fixture.mjs');
+const { immediateClient, memoryLedger, mockClient, saveReceipt, receiptImage } = await import('./ledger.fixture.mjs');
 const { requestUS } = await import('./domestic-us.mjs');
 const { selectionStep } = await import('./host.mjs');
 const { ledgerFile } = await import('./receipts.mjs');
 const { activeFile } = await import('./progress.mjs');
 assert.deepEqual([ledgerFile(), activeFile], [ledger, progress]);
-if (!import.meta.main || process.argv[2] === 'review') {
-  // CLI preload or one reviewer answer in the synthetic observation window.
+function simulatedOffer(active, pages = []) {
+  globalThis.inspectTab = async ({ tabId, targetId, offer }, work) => {
+    assert.deepEqual({ tabId, targetId, offer }, active);
+    pages.push(offer);
+    const page = { ...active, active: true, url: 'https://detail.1688.com/offer/' + offer + '.html' };
+    return work(async name => ({
+      tab_list: { tabs: [page] }, eval: { result: true }, snapshot: { snapshot: '- link "退出登录"' },
+    })[name]);
+  };
+}
+if (!import.meta.main || ['operator', 'review'].includes(process.argv[2])) {
   Date.now = () => Date.parse('2026-12-24T11:50:00Z');
   if (import.meta.main) {
+    const { action, active, prices, now } = JSON.parse(readFileSync(0, 'utf8'));
+    if (action.op === 'start') Date.now = () => Date.parse('2026-12-24T11:00:00Z');
+    else if (now) Date.now = () => Date.parse(now);
+    const pages = [], sends = [];
+    simulatedOffer(active, pages);
+    globalThis.connect = async ([provider], _, { beforeSellerSend }) => mockClient((tool, { asin }, { beforeSend }) => {
+      assert.equal(provider, 'sellersprite');
+      assert.equal(tool, 'keepa_trend');
+      const price = prices[asin];
+      assert.ok(price);
+      beforeSellerSend();
+      beforeSend();
+      sends.push(asin);
+      return { asin, ts: [89, 1, 0].map(d => Date.parse('2026-12-24') / 1000 - d * 86400),
+        series: { buybox: [price, price, price] }, billing: { chargedUnits: 1 } };
+    });
     const grant = { mode: 'authorized', check: () => true, batch: 'fixture', day: '2026-12-24',
-      target: 5, slots: 2, deadline: Date.parse('2026-12-24T12:00:00Z'), reviewCase: 'TEST000001-v1' };
-    console.log(JSON.stringify(await selectionStep(grant, JSON.parse(readFileSync(0, 'utf8')))));
+      target: 5, slots: 2, deadline: Date.parse('2026-12-24T12:00:00Z') };
+    if (process.argv[2] === 'review') grant.reviewCase = 'TEST000001-v1';
+    console.log(JSON.stringify({ result: await selectionStep(grant, action), pages, sends }));
   }
 } else {
   const day = '2026-12-26', asin = 'B000000001';
@@ -76,12 +110,17 @@ if (!import.meta.main || process.argv[2] === 'review') {
   // No transport has been installed yet. Discovery must find the saved page locally.
   assert.equal((await step('read', { question: start.question, route: 1 })).status, 'reuse');
   const page = await step('observe', { question: start.question, route: 1 });
-  const selected = await step('compare', { question: page.question, display: page.display, shown: [asin], selected: [asin], reason: 'tray' });
-  const ready = await step('identify', { question: selected.question, asin });
-  const query = (plan, ...requests) => ({ question: plan.question,
-    items: requests.map((request) => ({ asin, cardQuestion: plan.tasks[0].question, request })) });
+  const ready = await step('compare', { question: page.question, display: page.display, shown: [asin], selected: [asin], reason: 'tray' });
+  const item = (plan, request) => ({ asin, cardQuestion: plan.tasks[0].question, request });
+  const single = (plan, request) => step('read', { question: plan.question, ...item(plan, request) });
+  const group = (plan, ...requests) => step('reads', {
+    question: plan.question, items: requests.map(request => item(plan, request)),
+  });
+  const answer = (plan, fields) => {
+    const { id, question } = plan.tasks[0];
+    return step('answer', { asin, question: plan.question, answer: { id, question, ...fields } });
+  };
   const typo = api({ ...access, marketplace: 'US' });
-  const single = (p, request) => step('read', { question: p.question, ...query(p, request).items[0] });
   const catalog = (id, extra) => api({ region: 'NA', endpoint: 'catalogItems_getCatalogItem',
     parameters: { asin: id, marketplaceIds: ['ATVPDKIKX0DER'], ...extra } });
   const target = ready.tasks[0].catalog.request;
@@ -90,22 +129,17 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal(one.status, 'not_sent');
   assert.equal((await single(ready, target)).status, 'not_sent');
   const contents = 'tray with a removable rack';
-  globalThis.connect = async ([provider]) => ({
-    supports: () => true, close() {},
-    validate(spec) { assert.equal(spec.tool_version, '2020-12-01'); },
-    callTool(tool, params, { beforeSend }) {
-      beforeSend();
-      assert.equal(provider, 'sp_api');
-      assert.equal(tool, 'sp_api_read_only');
-      assert.deepEqual(params.parameters.includedData, ['attributes', 'summaries']);
-      assert.equal(params.parameters.asin, asin);
-      return { asin, summaries: null, attributes: { number_of_items: [{ value: 2 }], item_package_quantity: [{ value: 1 }],
-        unit_count: [{ value: 1, type: { value: 'Count' } }], included_components: [{ value: 'one tray' }],
-        bullet_point: [{ value: contents }, { value: 'other market', marketplace_id: 'OTHER' }] } };
-    },
-  });
+  globalThis.connect = async ([provider]) => immediateClient((tool, params) => {
+    assert.equal(provider, 'sp_api');
+    assert.equal(tool, 'sp_api_read_only');
+    assert.deepEqual(params.parameters.includedData, ['attributes', 'summaries']);
+    assert.equal(params.parameters.asin, asin);
+    return { asin, summaries: null, attributes: { number_of_items: [{ value: 2 }], item_package_quantity: [{ value: 1 }],
+      unit_count: [{ value: 1, type: { value: 'Count' } }], included_components: [{ value: 'one tray' }],
+      bullet_point: [{ value: contents }, { value: 'other market', marketplace_id: 'OTHER' }] } };
+  }, { validate: spec => assert.equal(spec.tool_version, '2020-12-01') });
   const lower = catalog(asin.toLowerCase(), { includedData: target.params.parameters.includedData });
-  const [invalid, allowed, savedCatalog] = await step('reads', query(ready, typo, api(access), lower));
+  const [invalid, allowed, savedCatalog] = await group(ready, typo, api(access), lower);
   delete globalThis.connect;
   assert.equal(invalid.reason, one.reason);
   assert.equal(invalid.id, undefined);
@@ -121,12 +155,11 @@ if (!import.meta.main || process.argv[2] === 'review') {
   for (const other of [catalog(peer), catalog(asin, { marketplaceIds: ['ATVPDKIKX0DER','OTHER'] }),
     catalog(asin, { identifiers: [peer] }), api({ ...target.params, region: 'EU' })])
     await assert.rejects(single(spec, other), /当前步骤/);
-  const identified = await step('answer', { asin, question: spec.question, answer: {
-    id: spec.tasks[0].id, question: spec.tasks[0].question, text: 'tray', description: 'tray',
-    buyerNeed: 'carry drinks', core: 'tray with rim',
+  const identified = await answer(spec, {
+    text: 'tray', description: 'tray', buyerNeed: 'carry drinks', core: 'tray with rim',
     components: [{ id: 'tray', perSet: 1 }, { id: 'rack', perSet: 1 }], reason: 'one kit',
     catalogCounts: { items: 2, packages: 1, reason: contents },
-  } });
+  });
   const history = (asin) => ({ provider: 'sellersprite', tool: 'keepa_trend', params: { asin, marketplace: 'US' } });
   const demand = (categoryId) => ({ provider: 'sellersprite', tool: 'category_demand_report',
     params: { categoryId, days: 365, marketplace: 'US' } });
@@ -135,18 +168,19 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal((await single(identified, history(asin))).status, 'not_sent');
   const pageQuery = (desc = true, cursor = 0) => ({ provider: 'sellersprite', tool: 'asin_list',
     params: { keyword: 'tray', page: { size: 100, cursor }, orderField: 'total_units', desc } });
-  const early = await step('reads', query(identified, history(asin), demand('12:34'),
-    pageQuery('true'), pageQuery(true, 'abc'), api(access)));
+  const early = await group(identified, history(asin), demand('12:34'),
+    pageQuery('true'), pageQuery(true, 'abc'), api(access));
   assert.equal(early.at(-1).id, allowed.id);
   assert.ok(early.slice(0, -1).every(r => r.status === 'not_sent' && r.reason && !r.id));
-  const draw = await step('answer', { asin, question: identified.question, answer: {
-    id: identified.tasks[0].id, question: identified.tasks[0].question, pages: [ordinary], packaging: [],
-    comparables: [{ asin: peer, tier: 'direct', reason: 'same set' }], reason: 'same use',
-  } });
+  const draw = await answer(identified, {
+    pages: [ordinary], packaging: [],
+    terms: { package: { source: 'owner_confirmed_sample', asin, version: 1, kg: 0.5, cm: [30, 20, 4], evidence: 'sample' } },
+    comparables: [{ asin: peer, tier: 'direct', reason: 'same set' }], reason: 'same use', singleTerm: 'only tray is sourced',
+  });
   let histories = 0;
   globalThis.connect = async ([provider], _, { beforeSellerSend }) => {
     assert.equal(provider, 'sellersprite');
-    return { supports: () => true, validate() {}, close() {}, callTool(tool, params, { beforeSend }) {
+    return mockClient((tool, params, { beforeSend }) => {
       beforeSellerSend();
       beforeSend();
       assert.equal(tool, 'keepa_trend');
@@ -154,47 +188,52 @@ if (!import.meta.main || process.argv[2] === 'review') {
       const price = params.asin === asin ? 35 : 19.99;
       return { asin: params.asin, ts: ['2026-11-15', day].map((v) => Date.parse(v) / 1000),
         series: { buybox: [price, price] }, billing: { chargedUnits: 1 } };
-    } };
+    });
   };
   // An all-new draw admits the target even after a low peer.
   const low = await single(draw, history(peer));
   assert.equal(low.status, 'reuse');
   const nextRead = await step('status');
-  const pair = await step('reads', query(nextRead, history(asin), history(peer)));
+  const pair = await group(nextRead, history(asin), history(peer));
   assert.deepEqual(pair.map((r) => r.status), ['reuse', 'reuse']);
   assert.equal(pair[1].id, low.id);
-  const plan = await step('status');
+  let plan = await step('status');
   assert.equal(plan.pendingRequests.length, 0);
   assert.equal(plan.tasks[0].step, 'sourcing');
   assert.equal((await single(plan, history(peer))).id, pair[1].id);
   assert.equal(histories, 2);
+  assert.equal((await single(plan, demand('12:34'))).status, 'not_sent');
+  const binding = { tabId: 't1', targetId: 'synthetic', offer: '123' };
+  simulatedOffer(binding);
+  const act = async (op, data) => plan = await step(op, { asin, question: plan.question,
+    cardQuestion: plan.tasks[0].question, ...data });
+  await act('offerPage', { ref: receiptImage(resolve('.local/lean')),
+    offers: [{ offer: binding.offer, variant: contents, unit: 'tray with rack' }] });
+  await act('take', { binding });
+  await act('release', { binding: plan.browser.binding });
   const opens = [], sends = [], closes = [];
   let fail = false, available = Promise.withResolvers(), drain = Promise.withResolvers();
   globalThis.connect = async ([provider]) => {
     opens.push(provider);
-    return { supports: () => true, validate() {},
-      async callTool(tool, params, { beforeSend }) {
-        beforeSend();
-        sends.push(provider);
-        if (provider === 'sellersprite') {
-          await available.promise;
-          return { ...params, billing: { chargedUnits: 1 } };
-        }
-        return fail ? { content: [{ type: 'text', text: '# SP-API Error\n### Error\nECONNRESET' }] } :
-          { asin: params.parameters.asin, attributes: {} };
-      },
-      async close() {
-        if (provider === 'sp_api') await drain.promise;
-        closes.push(provider);
-      },
-    };
+    return immediateClient(async (_tool, params) => {
+      sends.push(provider);
+      if (provider === 'sellersprite') {
+        await available.promise;
+        return { ...params, billing: { chargedUnits: 1 } };
+      }
+      return fail ? { content: [{ type: 'text', text: '# SP-API Error\n### Error\nECONNRESET' }] } :
+        { asin: params.parameters.asin, attributes: {} };
+    }, { async close() {
+      if (provider === 'sp_api') await drain.promise;
+      closes.push(provider);
+    } });
   };
   const malformed = catalog(asin, { includedData: 'dimensions' });
   const requests = [demand('12:34'), catalog(peer), demand('12:35'), demand('12:34'),
     malformed, demand('12'), catalog([asin]), { ...demand('12:34'), provider: 'sif' },
     { provider: 'sellersprite', tool: 'asin_list', params: { keyword: 'tray', page: { size: '100' } } }];
-  await assert.rejects(step('reads', query(plan, pageQuery())), /当前步骤/);
-  const work = step('reads', query(plan, ...requests));
+  await assert.rejects(group(plan, pageQuery()), /当前步骤/);
+  const work = group(plan, ...requests);
   await new Promise(setImmediate);
   assert.deepEqual(sends, ['sellersprite', 'sp_api']);
   assert.equal((await step('status')).pendingRequests.length, 1);
@@ -210,12 +249,12 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal(rows[0].id, rows[3].id);
   assert.equal(sends.length, 3);
   const again = await step('status');
-  assert.deepEqual((await step('reads', query(again, ...requests))).map((r) => r.id), rows.map((r) => r.id));
+  assert.deepEqual((await group(again, ...requests)).map((r) => r.id), rows.map((r) => r.id));
   assert.deepEqual(opens, ['sellersprite', 'sp_api']);
 
   fail = true;
   available = Promise.withResolvers();
-  const failing = step('reads', query(again, demand('12:36'), catalog('B000000002'), demand('12:37'), catalog('B000000003')));
+  const failing = group(again, demand('12:36'), catalog('B000000002'), demand('12:37'), catalog('B000000003'));
   await new Promise(setImmediate);
   const paused = await step('status');
   assert.equal(paused.action, 'paused');
@@ -277,23 +316,21 @@ if (!import.meta.main || process.argv[2] === 'review') {
   const discovery = (op, args, patch) => step(op, args, { ...next, ...patch });
   const snapshot = () => JSON.parse(db.prepare("SELECT state FROM rehearsals WHERE id='next'").get().state);
   const clock = snapshot().started;
-  let sent = 0;
-  globalThis.connect = async () => ({ supports: () => true, validate() {}, close() {},
-    callTool(tool, params, { beforeSend }) {
-      beforeSend();
-      assert.equal(tool, 'asin_list');
-      sent++;
-      const items = sent === 1 ? [] : [{ contact_name: 'not stored' }];
-      const body = { items, page: { cursor: 0 }, dataMode: 'NEAR_30_DAYS' };
-      if (sent !== 2) return { ...body, billing: { chargedUnits: 1 } };
-      const billing = { chargedUnits: 1, requestId: '00000000-0000-0000-0000-000000000018', remainingUnits: 15 };
-      const content = [body, { billing }].map(part => ({ type: 'text', text: JSON.stringify(part) }));
-      return { isError: false, structuredContent: { ...body, billing }, content };
-    } });
-  const first = await discovery('read', { question: (await discovery('status')).question, route: 1, group: 'B' });
-  const failed = await discovery('read', { question: (await discovery('status')).question, route: 1, group: 'D' });
+  const client = immediateClient((tool, params, sent) => {
+    assert.equal(tool, 'asin_list');
+    const items = sent === 1 ? [] : [{ contact_name: 'not stored' }];
+    const body = { items, page: { cursor: 0 }, dataMode: 'NEAR_30_DAYS' };
+    if (sent !== 2) return { ...body, billing: { chargedUnits: 1 } };
+    const billing = { chargedUnits: 1, requestId: '00000000-0000-0000-0000-000000000018', remainingUnits: 15 };
+    const content = [body, { billing }].map(part => ({ type: 'text', text: JSON.stringify(part) }));
+    return { isError: false, structuredContent: { ...body, billing }, content };
+  });
+  globalThis.connect = async () => client;
+  const discover = async (route, group) => discovery('read', { question: (await discovery('status')).question, route, group });
+  const first = await discover(1, 'B');
+  const failed = await discover(1, 'D');
   assert.equal(failed.status, 'failed');
-  await assert.rejects(discovery('read', { question: (await discovery('status')).question, route: 3 }), /未明/);
+  await assert.rejects(discover(3), /未明/);
   let interrupted = await discovery('status');
   assert.equal(interrupted.action, 'paused');
   assert.equal(interrupted.pendingRequests.length, 3);
@@ -320,10 +357,10 @@ if (!import.meta.main || process.argv[2] === 'review') {
   const { refreshBalances } = await import('./reads.mjs');
   const balanceAfter = { anchor: 1, receipt: withheld.rowid, requestKey: withheld.logical_request_key,
     hash: withheld.payload_sha256 };
-  const quota = { supports: () => true, validate() {}, callTool: () => ({
+  const quota = immediateClient(() => ({
     structuredContent: { remainingUnits: 14, billing: { chargedUnits: 0 } },
     content: [{ type: 'text', text: '{"remainingUnits":15}' }],
-  }) };
+  }));
   await assert.rejects(refreshBalances(store, quota, { ...next, balanceAfter }), /未明/);
   const other = store.db.prepare("SELECT * FROM api_request_ledger WHERE tool_name='quota_remaining' ORDER BY rowid DESC").get();
   assert.equal(other.status, 'unknown_needs_reconciliation');
@@ -375,6 +412,6 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.deepEqual([snapshot().started, snapshot().deadline], [clock, next.deadline]);
   assert.equal((await discovery('inspect', { key })).status, 'held');
   await assert.rejects(discovery('read', { question: back.question, route: 3 }), /只取首页/);
-  assert.equal(sent, 3);
+  assert.equal(client.sent.length, 3);
   store.close();
 }

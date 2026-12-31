@@ -20,35 +20,51 @@ const remote = {
   sellersprite: ['https://mcp.sellersprite.com/v2/mcp', 'secret-key'],
   sif: ['https://mcp.sif.com/mcp', 'Authorization'],
 };
-const reads = {
-  sellersprite: new Set([
-    'quota_remaining',
-    'asin_detail',
-    'asin_list',
-    'asin_review_list',
-    'keyword_aba_list',
-    'keyword_asin_list',
-    'keyword_batch_info',
-    'keyword_google_trend',
-    'keyword_trend',
-    'keepa_trend',
-    'category_report_detail',
-    'category_stats_list',
-    'category_demand_report',
-    'category_search',
-    'external_call',
-  ]),
-  sif: new Set([
-    'query_quota',
-    'market_get_asin_keyword_signals',
-    'market_assess_keyword_promotion',
-    'ops_get_listing_traffic_overview',
-    'ops_get_asin_sales_list',
-  ]),
-  sp_api: new Set(['sp_api_read_only']),
-};
 
-export const supportsRead = (provider, tool) => Object.hasOwn(reads, provider) && reads[provider].has(tool);
+// Shared by the connection, dispatcher and evidence reader. The estimate
+// reserves units only. Balances and the child purchase fallback have their
+// own exact request checks and no general-purpose dispatch permission.
+const method = (provider, units, ...purposes) => ({ provider, units, purposes });
+const reads = new Map([
+  ['quota_remaining', method('sellersprite', 0)],
+  ['asin_detail', method('sellersprite', 1, 'cost')],
+  ['asin_list', method('sellersprite', 1, 'discovery', 'research')],
+  ['asin_review_list', method('sellersprite', ({ size }) => Math.ceil((size ?? 100) / 20), 'research')],
+  ['keyword_aba_list', method('sellersprite', 1, 'discovery')],
+  ['keyword_asin_list', method('sellersprite', 1, 'research')],
+  ['keyword_batch_info', method('sellersprite', 1, 'discovery', 'research')],
+  ['keyword_google_trend', method('sellersprite', 1, 'research')],
+  ['keyword_trend', method('sellersprite', 1, 'research')],
+  ['keepa_trend', method('sellersprite', 1, 'cost')],
+  ['category_report_detail', method('sellersprite', 1, 'research')],
+  ['category_stats_list', method('sellersprite', 1, 'discovery')],
+  ['category_demand_report', method('sellersprite', 1, 'cost')],
+  ['category_search', method('sellersprite', 1, 'discovery')],
+  ['external_call', method('sellersprite', 2, 'discovery')],
+  ['query_quota', method('sif', 0)],
+  ['market_get_asin_keyword_signals', method('sif', 3, 'research')],
+  ['market_assess_keyword_promotion', method('sif', 4, 'research')],
+  ['ops_get_listing_traffic_overview', method('sif', 3, 'research')],
+  ['ops_get_asin_sales_list', method('sif', 1)],
+  ['sp_api_read_only', method('sp_api', null, 'cost')],
+]);
+const providers = new Set([...reads.values()].map(m => m.provider));
+const browserMethods = new Set([
+  'agent_browser_session_info',
+  'agent_browser_tab_list',
+  'agent_browser_snapshot',
+  'agent_browser_eval',
+  'agent_browser_hover',
+  'agent_browser_mouse_move',
+]);
+
+export const providerFor = tool => reads.get(tool)?.provider;
+export const supportsRead = (provider, tool) => reads.has(tool) && providerFor(tool) === provider;
+export const allowsRead = (tool, purpose) => reads.get(tool)?.purposes.includes(purpose) ?? false;
+export function readUnits(tool, params) {
+  const { units } = reads.get(tool);
+  return typeof units === 'function' ? units(params) : units;
+}
 
 function registrations(names) {
   const select = `import json,sys,tomllib
@@ -398,19 +414,8 @@ export async function openMcpTools(name, send, config = {}) {
   });
   const server = info.serverInfo?.name;
   await request('notifications/initialized');
-  const methodsAllowed =
-    name === 'agent-browser'
-      ? new Set([
-          'agent_browser_session_info',
-          'agent_browser_tab_list',
-          'agent_browser_snapshot',
-          'agent_browser_eval',
-          'agent_browser_hover',
-          'agent_browser_mouse_move',
-        ])
-      : reads[name];
   const enabled = (tool) =>
-    methodsAllowed.has(tool) &&
+    (name === 'agent-browser' ? browserMethods.has(tool) : supportsRead(name, tool)) &&
     !config.disabled_tools?.includes(tool) &&
     (!config.enabled_tools || config.enabled_tools.includes(tool));
   // Use the actual registered schemas, including paginated catalogs.
@@ -473,7 +478,7 @@ async function connect(name, config, send) {
 }
 
 export async function connectLocalMcp(names, load = registrations, options = {}) {
-  if (names.some((name) => !Object.hasOwn(reads, name)))
+  if (names.some((name) => !providers.has(name)))
     throw new Error('No enabled local operator for this provider.');
   const config = names.length ? load(names) : {};
   const clients = new Map(),

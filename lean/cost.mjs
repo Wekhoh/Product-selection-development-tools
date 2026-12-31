@@ -20,6 +20,7 @@ import {
   ratMax,
   ceilDivBig,
 } from '../src/utils/rational.mjs';
+import { nonemptyStr as text } from '../src/utils/objects.mjs';
 import { kaiqiProductCharge } from './fees/kaiqi.mjs';
 import { validPackage, supported, unsupportedFees, listingAllowed } from './fees/evidence.mjs';
 
@@ -27,25 +28,19 @@ export { costFacts } from './fees/evidence.mjs';
 
 const positive = (value) => Number.isFinite(value) && value > 0;
 const asText = (value) => value.n + '/' + value.d;
-const text = (value) => typeof value === 'string' && value.trim().length > 0;
 
 // Only the observed referral fraction is used for the proposed private label.
 // The 2027 fee table supplies a floor. A cent-rounded match retains the published rate.
 function referralRate(asin, saleUsd, schedule, observations) {
   if (!schedule || !text(asin)) return null;
-  const matches = [observations]
-    .flat()
-    .filter(
-      (row) =>
-        row?.asin === asin &&
-        row.saleUsd === saleUsd &&
-        supported(row.evidence) &&
-        positive(row.feeUsd) &&
-        row.feeUsd < saleUsd
-    );
-  if (new Set(matches.map((row) => row.feeUsd)).size !== 1) return null;
+  const observedFees = new Set();
+  for (const row of [observations].flat()) {
+    if (row?.asin === asin && row.saleUsd === saleUsd && supported(row.evidence) &&
+        positive(row.feeUsd) && row.feeUsd < saleUsd) observedFees.add(row.feeUsd);
+  }
+  if (observedFees.size !== 1) return null;
+  const [observed] = observedFees;
   const floor = schedule.schedule.type === 'flat' ? schedule.schedule.rate : schedule.effective_rate;
-  const observed = matches[0].feeUsd;
   return Math.round(observed * 100) === Math.round(saleUsd * floor * 100) ? floor : Math.max(floor, observed / saleUsd);
 }
 
@@ -83,54 +78,62 @@ function validCoupon(coupon, saleUsd) {
 }
 
 export function cost(saleUsd, goodsCnyPerSet, facts = {}, coupon = null) {
-  return evaluate(saleUsd, facts, coupon, { goodsCnyPerSet });
+  return scenarioCost({ saleUsd, coupon }, facts)({ goodsCnyPerSet });
 }
 
 // An upper bound before procurement. No quote, contribution or scoreable offer.
 export function goodsBound(saleUsd, facts = {}, coupon = null) {
-  return evaluate(saleUsd, facts, coupon, null);
+  return scenarioCost({ saleUsd, coupon }, facts)();
 }
 
-function evaluate(saleUsd, facts, coupon, quote) {
+// One price and its coupon, local to this investigation. A heavier parcel
+// has its own tariff. Both margins must still be checked for each quote.
+export function scenarioCost({ saleUsd, coupon = null }, facts) {
   facts ??= {};
-  const original = calculate(saleUsd, facts, coupon, quote);
-  if (original.missing) return original;
-  const { headhaul, fees, tariff, ...result } = original;
-  if (quote) result.fees = fees;
-  const { weightConflict: conflict, alternativePackage, package: pkg } = facts;
-  if (conflict == null && alternativePackage == null) return result;
+  const current = {};
+  const alternate = {};
+  return (quote) => {
+    const original = calculate(saleUsd, facts, coupon, quote, current);
+    if (original.missing) return original;
+    const { headhaul, fees, tariff, ...result } = original;
+    if (quote) result.fees = fees;
+    const { weightConflict: conflict, alternativePackage, package: pkg } = facts;
+    if (conflict == null && alternativePackage == null) return result;
 
-  // The item's net weight can expose a fee change, but cannot establish a new parcel weight.
-  const comparable =
-    conflict?.asin === pkg.asin &&
-    conflict.packageKg === pkg.kg &&
-    positive(conflict.itemKg) &&
-    conflict.itemKg > pkg.kg &&
-    supported(conflict.evidence) &&
-    text(conflict.field) &&
-    isDeepStrictEqual(alternativePackage, { ...pkg, kg: conflict.itemKg });
-  const heavier = comparable
-    ? calculate(saleUsd, { ...facts, package: alternativePackage }, coupon, quote)
-    : { missing: ['alternativePackage'] };
-  const feesChanged = heavier.missing
-    ? null
-    : ratCmp(headhaul, heavier.headhaul) !== 0 || Object.keys(fees).some((key) => fees[key] !== heavier.fees[key]);
-  const bracketChanged = heavier.missing ? null : !isDeepStrictEqual(tariff, heavier.tariff);
-  const floorChanged = heavier.missing ? null : original.meetsFloor !== heavier.meetsFloor;
-  const summary = ({ margin, costRoomUsd, meetsFloor, fees, missing }) =>
-    missing ? { missing } : { margin, costRoomUsd, meetsFloor, fees };
-  const weightConflict = { ...conflict, feesChanged, bracketChanged, floorChanged,
-    original: summary(original), heavier: summary(heavier) };
-  const usable = conflict?.displayMatch === true && bracketChanged === false && floorChanged === false;
-  return usable ? { ...result, weightConflict } : { missing: ['weightConflict'], weightConflict };
+    // The item's net weight can expose a fee change, but cannot establish a new parcel weight.
+    const comparable =
+      conflict?.asin === pkg.asin &&
+      conflict.packageKg === pkg.kg &&
+      positive(conflict.itemKg) &&
+      conflict.itemKg > pkg.kg &&
+      supported(conflict.evidence) &&
+      text(conflict.field) &&
+      isDeepStrictEqual(alternativePackage, { ...pkg, kg: conflict.itemKg });
+    const heavier = comparable
+      ? calculate(saleUsd, { ...facts, package: alternativePackage }, coupon, quote, alternate)
+      : { missing: ['alternativePackage'] };
+    const feesChanged = heavier.missing
+      ? null
+      : ratCmp(headhaul, heavier.headhaul) !== 0 || Object.keys(fees).some((key) => fees[key] !== heavier.fees[key]);
+    const bracketChanged = heavier.missing ? null : !isDeepStrictEqual(tariff, heavier.tariff);
+    const floorChanged = heavier.missing ? null : original.meetsFloor !== heavier.meetsFloor;
+    const summary = ({ margin, costRoomUsd, meetsFloor, fees, missing }) =>
+      missing ? { missing } : { margin, costRoomUsd, meetsFloor, fees };
+    const weightConflict = { ...conflict, feesChanged, bracketChanged, floorChanged,
+      original: summary(original), heavier: summary(heavier) };
+    const usable = conflict?.displayMatch === true && bracketChanged === false && floorChanged === false;
+    return usable ? { ...result, weightConflict } : { missing: ['weightConflict'], weightConflict };
+  };
 }
 
-function calculate(saleUsd, facts, coupon, quote) {
+function calculate(saleUsd, facts, coupon, quote, parcel) {
+  const invalidGoods = quote && !positive(quote.goodsCnyPerSet);
+  if (!invalidGoods && parcel.project) return parcel.project(quote);
   const { asin, fx, returnRate, returnEvidence, materialClasses, restriction, feeCategory } = facts;
   const missing = [];
   if (!text(asin)) missing.push('asin');
   if (!positive(saleUsd)) missing.push('saleUsd');
-  if (quote && !positive(quote.goodsCnyPerSet)) missing.push('goodsCnyPerSet');
+  if (invalidGoods) missing.push('goodsCnyPerSet');
   if (!validPackage(facts.package, asin)) missing.push('package');
   if (
     !positive(fx?.cnyPerUsd) ||
@@ -164,7 +167,6 @@ function calculate(saleUsd, facts, coupon, quote) {
   if (issue) missing.push(issue);
   if (facts.coupon != null || !validCoupon(coupon, saleUsd)) missing.push('coupon');
   if (missing.length) return { missing };
-
   const table = lookupScenarioFees2027(facts, coupon?.listUsd ?? saleUsd, schedule.canonical_category);
   if (table.missing) return table;
   const commission = netReferral({
@@ -178,7 +180,8 @@ function calculate(saleUsd, facts, coupon, quote) {
   // Unknown coupon history permits a price estimate without a coupon deduction.
   // Keep the fee explicitly unknown in the result, separate from confirmed absence.
   const couponUsd = coupon?.unknown === true ? null : coupon ? couponFeeUsd(saleUsd) : 0;
-  const deductions = [commission.net_usd, ...Object.values(table.fees)];
+  const { fees, ...tariffBasis } = table;
+  const deductions = [commission.net_usd, ...Object.values(fees)];
   if (couponUsd != null) deductions.push(couponUsd);
   const price = ratio(saleUsd);
   const revenue = multiply(price, subtract(ratio(1), ratio(returnRate)));
@@ -189,59 +192,58 @@ function calculate(saleUsd, facts, coupon, quote) {
   });
   const exchange = ratio(fx.cnyPerUsd);
   const shipping = freight(facts.package, supplement, exchange);
-  const goods = quote && divide(ratio(quote.goodsCnyPerSet), exchange);
   const expenses = [...deductions, payout.collection_usd].map(ratio).reduce(add, shipping.amount);
   const beforeGoods = subtract(revenue, expenses);
-  const contribution = quote ? subtract(beforeGoods, goods) : beforeGoods;
-  const margin = divide(contribution, revenue);
   const floor = multiply(revenue, ratio(policy.pre_ad_margin_floor));
-  const available = subtract(contribution, floor);
-  const result = {
-    saleUsd,
-    margin: ratToNumber(margin),
-    costRoomUsd: ratToNumber(available),
-    meetsFloor: available.n >= 0n,
-    maxGoodsCnyPerSet: ratToNumber(multiply(subtract(beforeGoods, floor), exchange)),
-    headhaul: shipping.amount,
-    tariff: table,
-    fees: {
-      referralNetUsd: commission.net_usd,
-      ...table.fees,
-      couponUsd,
-      collectionUsd: payout.collection_usd,
-      headhaulUsd: ratToNumber(shipping.amount),
-    },
-  };
-  if (!quote) return result;
   const ads = multiply(price, ratio(policy.ad_sensitivity_fraction));
-  return {
-    ...result,
-    coupon,
-    goodsCnyPerSet: quote.goodsCnyPerSet,
-    returnRate,
-    netRevenueUsd: ratToNumber(revenue),
-    contributionUsd: ratToNumber(contribution),
-    exact: { margin: asText(margin), contributionUsd: asText(contribution) },
-    afterAdsMargin: ratToNumber(divide(subtract(contribution, ads), revenue)),
-    fees: { ...result.fees, goodsUsd: ratToNumber(goods) },
-    basis: {
-      fx,
-      feeCategory,
-      referralRate: rate,
-      refundAdministrationUsd: commission.administration_usd,
-      estimatedPayoutUsd: payout.estimated_disbursement_usd,
-      collectionRate: policy.collection_rate,
-      headhaul: shipping.detail,
-      returnThreshold: table.returnThreshold,
-      perReturnUsd: table.perReturnUsd,
-      specialHandlingUsd: table.specialHandlingUsd,
-      sales,
-      storage,
-      inbound,
-      storageDays: policy.average_inventory_days,
-      tier: table.tier,
-      band: table.band,
-      version: table.version,
-    },
+  const maxGoodsCnyPerSet = ratToNumber(multiply(subtract(beforeGoods, floor), exchange));
+  parcel.project = (quote) => {
+    const goods = quote && divide(ratio(quote.goodsCnyPerSet), exchange);
+    const contribution = quote ? subtract(beforeGoods, goods) : beforeGoods;
+    const margin = divide(contribution, revenue);
+    const available = subtract(contribution, floor);
+    const result = {
+      saleUsd,
+      margin: ratToNumber(margin),
+      costRoomUsd: ratToNumber(available),
+      meetsFloor: available.n >= 0n,
+      maxGoodsCnyPerSet,
+      headhaul: shipping.amount,
+      tariff: table,
+      fees: {
+        referralNetUsd: commission.net_usd,
+        ...fees,
+        couponUsd,
+        collectionUsd: payout.collection_usd,
+        headhaulUsd: ratToNumber(shipping.amount),
+      },
+    };
+    if (!quote) return result;
+    return {
+      ...result,
+      coupon,
+      goodsCnyPerSet: quote.goodsCnyPerSet,
+      returnRate,
+      netRevenueUsd: ratToNumber(revenue),
+      contributionUsd: ratToNumber(contribution),
+      exact: { margin: asText(margin), contributionUsd: asText(contribution) },
+      afterAdsMargin: ratToNumber(divide(subtract(contribution, ads), revenue)),
+      fees: { ...result.fees, goodsUsd: ratToNumber(goods) },
+      basis: {
+        fx,
+        feeCategory,
+        referralRate: rate,
+        refundAdministrationUsd: commission.administration_usd,
+        estimatedPayoutUsd: payout.estimated_disbursement_usd,
+        collectionRate: policy.collection_rate,
+        headhaul: { ...shipping.detail, supplement: { ...supplement } },
+        ...tariffBasis,
+        sales,
+        storage,
+        inbound,
+        storageDays: policy.average_inventory_days,
+      },
+    };
   };
+  return parcel.project(quote);
 }

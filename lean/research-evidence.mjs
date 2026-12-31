@@ -1,31 +1,33 @@
 import { optionalReceipt, readStatus } from './receipts.mjs';
+import { providerFor } from './local-mcp.mjs';
 import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
 import { calendarDaysBetweenIso, evidenceDay, sellerSnapshotAge } from '../src/utils/dates.mjs';
 import { coverageIssue } from '../src/adapters/mcp-envelope.mjs';
 import { nonemptyStr } from '../src/utils/objects.mjs';
 
 export const wordKey = (word) => nonemptyStr(word) ? word.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ') : '';
-export const providerFor = (tool) => /^(market|ops)_/.test(tool) ? 'sif' : 'sellersprite';
+export { providerFor };
 const bids = ['keyword_batch_info', 'market_assess_keyword_promotion'];
 const trends = ['keyword_trend', 'keyword_google_trend'];
-export const bindsSelection = (tool) => bids.includes(tool) || trends.includes(tool) || tool === 'ops_get_listing_traffic_overview';
+export const exposureTool = 'ops_get_listing_traffic_overview';
+export const bindsSelection = (tool) => bids.includes(tool) || trends.includes(tool) || tool === exposureTool;
 
 // The host supplies the batch membership. Match the request before opening
 // the payload, so other cases' originals never enter this case by proximity.
 export function researchSources(ledger, state, reuseId) {
   const history = (state.reads ?? []).filter((e) => (!e.batch || e.batch === state.batch) && (!e.step || e.step === 'research'));
   const own = history.filter((e) => e.version == null || e.version === state.version);
-  const rows = [...history, ...(state.batchReads ?? [])].filter((e) =>
-    (!e.batch || e.batch === state.batch) && (!e.step || e.step === 'research' ||
-      (e.step === 'discovery' && e.tool === 'keyword_batch_info')));
+  const shared = (state.batchReads ?? []).filter((e) => (!e.batch || e.batch === state.batch) &&
+    (!e.step || e.step === 'research' || (e.step === 'discovery' && e.tool === 'keyword_batch_info')));
+  const rows = Map.groupBy([...history, ...shared], (e) => e.tool);
   const query = ledger.prepare(`SELECT provider, tool_name tool, marketplace, account_scope account, mode,
     observation_cutoff_date day, normalized_params_json params FROM api_request_ledger WHERE rowid=?`);
   const requests = new Map(), originals = new Map(), refs = [], researchGaps = [], pending = new Set();
   const gap = (items, status, reason, extra) => researchGaps.push({ items, status, reason, ...extra });
   function request(id, tool) {
     const provider = providerFor(tool);
-    if (!Number.isSafeInteger(id) || id < 1 || (state.batch && id !== reuseId && !rows.some((r) =>
-      r.id === id && r.tool === tool && (!r.provider || r.provider === provider)))) throw Error('评分原件不属于本批次');
+    if (!Number.isSafeInteger(id) || id < 1 || (state.batch && id !== reuseId && !rows.get(tool)?.some((r) =>
+      r.id === id && (!r.provider || r.provider === provider)))) throw Error('评分原件不属于本批次');
     if (!requests.has(id)) {
       const row = query.get(id);
       if (!row || row.marketplace !== 'US' || row.account !== 'selection' || row.mode !== 'fresh_observation' ||
@@ -36,8 +38,9 @@ export function researchSources(ledger, state, reuseId) {
     if (row.tool !== tool || row.provider !== provider || row.params.marketplace !== 'US') throw Error('评分原件来源不符 ' + id);
     return row.params;
   }
-  function find(tool, match, pool = rows) {
-    return [...new Set(pool.filter((r) => r.tool === tool && r.id !== reuseId && match(request(r.id, tool))).map((r) => r.id))];
+  function find(tool, match, pool = rows.get(tool) ?? []) {
+    const ids = new Set(pool.filter((r) => r.tool === tool && r.id !== reuseId).map((r) => r.id));
+    return [...ids].filter((id) => match(request(id, tool)));
   }
   function original(id, tool) {
     const params = request(id, tool);
@@ -76,8 +79,10 @@ export function researchSources(ledger, state, reuseId) {
   }
   function pick(items, tool, match, explicit, label, usable = () => true) {
     const ids = find(tool, match);
-    if (explicit != null && !match(request(explicit, tool))) throw Error(label + '不符');
-    if (explicit != null && !ids.includes(explicit)) ids.push(explicit);
+    if (explicit != null && !ids.includes(explicit)) {
+      if (!match(request(explicit, tool))) throw Error(label + '不符');
+      ids.push(explicit);
+    }
     if (!ids.length) return;
     const valid = ids.filter((id) => {
       const raw = original(id, tool);
@@ -99,24 +104,23 @@ export function researchSources(ledger, state, reuseId) {
 // original request is also the evidence for older reads without annotations.
 export function selectedWords(sources, input, terms) {
   const { own, request } = sources;
-  const choices = own.filter((r) => bids.includes(r.tool) || trends.includes(r.tool));
   const locked = own.find((r) => r.evidence?.keywords?.length)?.evidence.keywords;
-  const prior = choices.find((r) => trends.includes(r.tool));
+  const prior = own.find((r) => trends.includes(r.tool));
   const mainKeyword = own.find((r) => r.evidence?.mainKeyword)?.evidence.mainKeyword ??
     (prior && request(prior.id, prior.tool).keyword);
-  const known = new Set([...terms].map(wordKey));
-  const brandKeywords = [...new Set([...own.flatMap((r) => r.evidence?.brandKeywords ?? []),
-    ...(input.brandKeywords ?? [])].map(wordKey))];
-  const generic = (word) => known.has(wordKey(word)) && !brandKeywords.includes(wordKey(word));
-  const inferred = choices.filter((r) => bids.includes(r.tool))
-    .flatMap((r) => request(r.id, r.tool).keywords ?? []).filter(generic);
+  const brands = new Set([...own.flatMap((r) => r.evidence?.brandKeywords ?? []),
+    ...(input.brandKeywords ?? [])].map(wordKey));
+  const generic = new Set([...terms].map(wordKey)).difference(brands);
+  const inferred = own.filter((r) => bids.includes(r.tool))
+    .flatMap((r) => request(r.id, r.tool).keywords ?? []).filter((k) => generic.has(wordKey(k)));
   const keywords = input.keywords ?? locked ?? [...new Set(inferred)];
   const primary = input.mainKeyword ?? mainKeyword;
-  if (!Array.isArray(keywords) || !keywords.every(generic) || new Set(keywords.map(wordKey)).size !== keywords.length)
+  const selected = Array.isArray(keywords) && new Set(keywords.map(wordKey));
+  if (!selected || selected.size !== keywords.length || !selected.isSubsetOf(generic))
     throw Error('购买词缺少出处、重复或属于竞品品牌词');
-  if (locked && (keywords.length !== locked.length ||
-      !keywords.every((k) => locked.some((v) => wordKey(v) === wordKey(k))))) throw Error('不得在取价后改变已选购买词');
-  if ((primary != null && !generic(primary)) || (mainKeyword && wordKey(primary) !== wordKey(mainKeyword)))
+  if (locked && (selected.size !== locked.length || !selected.isSubsetOf(new Set(locked.map(wordKey)))))
+    throw Error('不得在取价后改变已选购买词');
+  if ((primary != null && !generic.has(wordKey(primary))) || (mainKeyword && wordKey(primary) !== wordKey(mainKeyword)))
     throw Error('需求趋势主词缺少出处、属于品牌词或与原选择不符');
-  return { keywords, mainKeyword: primary, brandKeywords };
+  return { keywords, mainKeyword: primary, brandKeywords: [...brands] };
 }

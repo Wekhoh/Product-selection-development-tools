@@ -2,6 +2,7 @@ import { canonicalizeConnectorToolName } from '../src/provider-guards.mjs';
 import { isPlainObject } from '../src/utils/objects.mjs';
 import { observation } from '../src/provider-lookups.mjs';
 import { diagnosticPrefix, ordinaryQuery, receipt, spReadStatus } from './receipts.mjs';
+import { refreshIds } from './domestic-us.mjs';
 
 // Only the shared US connector ledger. Never write a lock, settle a charge or
 // authorize a send here. A dispatcher must recheck inside its reservation.
@@ -73,8 +74,9 @@ export function lookup(db, { provider, tool, params, day, authorized, units }) {
     .replace(/^(sp-api|amazon_sp_api)$/, 'sp_api');
   tool = canonicalizeConnectorToolName(tool);
   const wanted = observation(provider, tool, params);
+  const targets = provider === 'sellersprite' && tool === 'asin_list' && refreshIds(wanted.fields);
   const rows = db
-    .prepare(`SELECT rowid id,status,tool_name,account_scope,normalized_params_json,semantic_lock_key,
+    .prepare(`SELECT rowid id,status,tool_name,tool_version,account_scope,normalized_params_json,semantic_lock_key,
     mode,repeat_submission_allowed,billing_status,ss_mcp_units,sif_units,reconciliation_note
     FROM api_request_ledger WHERE provider=? AND canonical_tool=?
     AND marketplace='US' AND (status IN ${unsettled} OR billing_status!='known' OR observation_cutoff_date=?)
@@ -85,7 +87,12 @@ export function lookup(db, { provider, tool, params, day, authorized, units }) {
     const { id, status } = row;
     const original = JSON.parse(row.normalized_params_json);
     const saved = observation(provider, tool, original);
-    if (row.semantic_lock_key !== wanted.lock && saved.lock !== wanted.lock) continue;
+    const group = targets && refreshIds(saved.fields);
+    const overlaps = group && targets.some(asin => group.includes(asin));
+    if (!overlaps && row.semantic_lock_key !== wanted.lock && saved.lock !== wanted.lock) continue;
+    const compatible = overlaps && row.tool_version === 'v2' && row.tool_name === tool &&
+      row.account_scope === 'selection' && row.mode === 'fresh_observation' &&
+      wanted.fields.includefields.every(f => saved.fields.includefields.includes(f));
     // An independent diagnostic does not replace the failed business read.
     // A legacy failure may have a repeat bit despite returning a real error.
     if (provider === 'sp_api' && status === 'completed' && row.billing_status === 'known' &&
@@ -100,13 +107,16 @@ export function lookup(db, { provider, tool, params, day, authorized, units }) {
       row.account_scope === 'selection' &&
       row.mode === 'fresh_observation' &&
       row.billing_status === 'known' &&
-      (saved.exact === wanted.exact || (saved.lock === wanted.lock &&
+      (saved.exact === wanted.exact || (compatible && targets.every(asin => group.includes(asin))) ||
+        (saved.lock === wanted.lock &&
         ((provider === 'sellersprite' && tool === 'asin_list' && ordinaryQuery(params) && ordinaryQuery(original)) ||
          (provider === 'sif' && tool === 'ops_get_asin_sales_list'))))
     ) {
       if (!reuse) reuse = { status: 'reuse', id, tool: row.tool_name };
     } else if (
-      !['completed', 'failed'].includes(status) ||
+      // Another worker covered part of this group during connection.
+      // Keep the old lock. The next call will request just the missing rows.
+      (compatible && status === 'completed') || !['completed', 'failed'].includes(status) ||
       !row.repeat_submission_allowed ||
       (status === 'completed' && row.billing_status !== 'known') ||
       (status === 'failed' && (row.billing_status !== 'known' || row.ss_mcp_units > 0 || row.sif_units > 0))

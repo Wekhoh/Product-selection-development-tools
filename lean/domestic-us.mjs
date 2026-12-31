@@ -60,12 +60,20 @@ export const listingFields = Object.freeze([
 
 // A selected older child gets a current observation before it has a case.
 // No alternative products or discovery filters can ride on this request.
-export function refreshTarget(asin) {
-  if (!validAsin(asin)) throw Error('目标子体不符');
+export function refreshTarget(...asins) {
+  if (!asins.length || !asins.every(validAsin)) throw Error('目标子体不符');
   return {
     provider: 'sellersprite', tool: 'asin_list',
-    params: { marketplace: 'US', asins: [asin], page: { cursor: 0, size: 1 }, includeFields: listingFields },
+    params: { marketplace: 'US', asins: asins.sort(), page: { cursor: 0, size: asins.length }, includeFields: listingFields },
   };
+}
+
+// Ledger spelling. Only unfiltered first pages sized for every requested
+// child can be split. Discovery filters and later cursors change scope.
+export function refreshIds({ asins, marketplace, page, includefields, ...filters }) {
+  if (marketplace === 'US' && Array.isArray(asins) && asins.length && asins.every(validAsin) &&
+      page?.cursor === '0' && page.size >= asins.length && Array.isArray(includefields) &&
+      includefields.length && !Object.keys(filters).length) return asins;
 }
 
 const validAsin = (value) => typeof value === 'string' && /^[A-Z0-9]{10}$/.test(value);
@@ -74,7 +82,6 @@ const ago = (asOf, days) => new Date(Date.parse(asOf) - days * 86400000).toISOSt
 const inclusive = ([min, max]) => (max == null ? { min } : { min, max });
 const inRange = (value, range) =>
   Number.isFinite(value) && value >= range.min && (range.max == null || value <= range.max);
-const firstPage = () => ({ cursor: 0, size: usSampling.pageSize });
 const knownUS = (row) =>
   (!row.marketplace || row.marketplace === 'US') &&
   (!row.currency || row.currency === 'USD' || (row.marketplace === 'US' && row.currency === '$'));
@@ -108,17 +115,13 @@ function bandFilters(group, asOf, lower) {
   return filters;
 }
 
+const soldRepresentative = (row) =>
+  isRepresentative(row) && Number.isSafeInteger(row.monthlySales) && row.monthlySales > 0;
+
 function match(row, filters) {
   if (!knownUS(row) || !validAsin(row.asin) || !nonemptyStr(row.title) || !inRange(row.price, filters.price))
     return false;
-  if (
-    filters.sales &&
-    (!isRepresentative(row) ||
-      !Number.isSafeInteger(row.monthlySales) ||
-      row.monthlySales <= 0 ||
-      !inRange(row.monthlySales, filters.sales))
-  )
-    return false;
+  if (filters.sales && (!soldRepresentative(row) || !inRange(row.monthlySales, filters.sales))) return false;
   if (filters.reviewCount && (!Number.isSafeInteger(row.reviewCount) || !inRange(row.reviewCount, filters.reviewCount)))
     return false;
   if (filters.salesGrowth && !(Number.isFinite(row.salesGrowth) && row.salesGrowth > filters.salesGrowth.min))
@@ -132,16 +135,7 @@ function match(row, filters) {
   return true;
 }
 
-export function groupsFor(row, asOf) {
-  if (!validIsoDate(asOf)) throw Error('缺少美站观察日');
-  return Object.keys(usSampling.bands).filter(
-    (group) => match(row, bandFilters(group, asOf)) || (group === 'D' && match(row, bandFilters(group, asOf, true)))
-  );
-}
-
-export function fbmLeads(rows) {
-  return rows.filter((row) => knownUS(row) && row.fulfillment === 'FBM');
-}
+export const fbmLead = (row) => knownUS(row) && row.fulfillment === 'FBM';
 
 const normalized = (value) => (nonemptyStr(value) ? keywordKey(value).replace(/\s+/g, ' ') : '');
 const amazonRetail = (row) =>
@@ -173,7 +167,11 @@ function shopProducts(items) {
   return [...new Set(aliases.values())].map(({ row }) => row);
 }
 
-function shopFacts(rows, asOf) {
+// Find qualifying sellers and the unresolved uses that could change qualification together.
+export function shopCandidates(rows, asOf, preferredIds = []) {
+  if (!validIsoDate(asOf)) throw Error('缺少美站观察日');
+  const bands = Object.keys(usSampling.bands).map((group) => bandFilters(group, asOf));
+  bands.push(bandFilters('D', asOf, true));
   const bySeller = new Map();
   const names = new Map();
   for (const row of rows) {
@@ -181,44 +179,32 @@ function shopFacts(rows, asOf) {
     if (!knownUS(row) || !name || !nonemptyStr(row.sellerId)) continue;
     if (!names.has(name)) names.set(name, new Set());
     names.get(name).add(row.sellerId);
-    if (![1, 3, 4, 5].includes(row.route) || row.inScope !== true || amazonRetail(row) || !groupsFor(row, asOf).length)
-      continue;
+    if (![1, 3, 4, 5].includes(row.route) || row.inScope !== true || amazonRetail(row)) continue;
+    if (!bands.some((filters) => match(row, filters))) continue;
     if (!bySeller.has(row.sellerId)) bySeller.set(row.sellerId, []);
     bySeller.get(row.sellerId).push(row);
   }
-  const shops = [];
+  const shops = [], queries = [];
   for (const [id, items] of bySeller) {
     const products = shopProducts(items);
-    const name = products[0].sellerName.trim();
-    const ambiguous = names.get(normalized(name)).size > 1 || items.some((row) => normalized(row.sellerName) !== normalized(name));
-    const uses = new Set(products.map(confirmedUse).filter(Boolean));
-    const unknown = products.filter((row) => !confirmedUse(row));
+    const uses = Map.groupBy(products, confirmedUse);
+    const unknown = uses.get('') ?? [];
+    uses.delete('');
     const boutique = uses.size >= usSampling.shopUses;
+    if (!boutique && uses.size + unknown.length >= usSampling.shopUses) queries.push(...unknown);
     // A recent eligible child is valid even if its older sibling represents the common use.
     const recent = items.find((row) => {
       const days = calendarDaysBetweenIso(evidenceDay(row.availableDate), asOf);
       return days != null && days >= 0 && days <= limits.boutique_breakout_max_age_days;
     });
-    const questions = !boutique && uses.size + unknown.length >= usSampling.shopUses ? unknown : [];
+    if (!boutique && !recent) continue;
+    const name = products[0].sellerName.trim();
+    const key = normalized(name);
+    const ambiguous = names.get(key).size > 1 || items.some((row) => normalized(row.sellerName) !== key);
     const shop = { id, name, boutique, breakout: Boolean(recent), items: products, ambiguous };
     if (recent && !products.includes(recent)) shop.breakoutItem = recent;
-    shops.push({ shop, questions });
+    shops.push(shop);
   }
-  return shops;
-}
-
-// These are the only unresolved rows that could change boutique eligibility.
-// The caller checks cached advice, then records its own verified use on the row.
-export function shopQuestions(rows, asOf) {
-  return shopFacts(rows, asOf)
-    .filter(({ questions }) => questions.length)
-    .map(({ shop, questions }) => ({ id: shop.id, name: shop.name, items: questions }));
-}
-
-export function chooseShops(rows, asOf, preferredIds = []) {
-  const shops = shopFacts(rows, asOf)
-    .map(({ shop }) => shop)
-    .filter((shop) => shop.boutique || shop.breakout);
   const preference = (shop) =>
     preferredIds.indexOf(shop.id) < 0 ? preferredIds.length : preferredIds.indexOf(shop.id);
   shops.sort((a, b) => preference(a) - preference(b));
@@ -235,7 +221,7 @@ export function chooseShops(rows, asOf, preferredIds = []) {
     selected.push(...tier.filter((shop) => !selected.includes(shop)).slice(0, usSampling.shops - selected.length));
     if (selected.length >= usSampling.shops) break;
   }
-  return selected;
+  return { shops: selected, queries };
 }
 
 function itemsOf(body) {
@@ -302,12 +288,13 @@ export function byRequestedAsin(asins, items) {
   return { matched, missing: [...wanted].filter((id) => !found.has(id)), unexpected: items.length - matched.length };
 }
 
-export function monthlyTerms(body, month) {
+function monthlyTerms(body, month, keyword, terms = termRows(body)) {
   if (!/^[0-9]{4}(0[1-9]|1[0-2])$/.test(month) || body?.dateType !== 'MONTH' || body.date !== month) {
     throw Error('需要同月 ABA 原始月表');
   }
-  return termRows(body)
-    .filter((row) => row.keyword && knownUS(row))
+  const key = keywordKey(keyword);
+  return terms
+    .filter((row) => row.keyword && knownUS(row) && keywordKey(row.keyword) === key)
     .map((row) => {
       const known =
         Number.isSafeInteger(row.purchases) &&
@@ -330,7 +317,7 @@ function extension(request, input, prior) {
   const seed = seedFor(input);
   const used = prior.filter((row) => row.group === group);
   request.source = seed.source;
-  const page = firstPage();
+  const { page } = request.params;
   if (group === 'G') {
     if (input.action === 'products') {
       if (!nonemptyStr(seed.keyword) || used.some((row) => row.tool === 'asin_list'))
@@ -390,20 +377,24 @@ function supplyGap(request, input, prior) {
     const { month } = input;
     if (!nonemptyStr(keyword) || !/^[0-9]{4}(0[1-9]|1[0-2])$/.test(month)) throw Error('缺产品词或月表月份');
     const previous = prior.filter((row) => row.group === 'B');
+    const key = keywordKey(keyword);
     const terms = new Set(previous.map((row) => keywordKey(row.params.keyword)));
     const tool = input.action === 'products' ? 'asin_list' : 'keyword_aba_list';
     if (previous.some((row) => row.month !== month)) throw Error('本轮不得混用不同月份');
-    if (previous.some((row) => row.tool === tool && keywordKey(row.params.keyword) === keywordKey(keyword))) {
+    if (previous.some((row) => row.tool === tool && keywordKey(row.params.keyword) === key))
       throw Error('该词已经查过，不换写法重查');
-    }
-    terms.add(keywordKey(keyword));
+    terms.add(key);
     if (terms.size > usSampling.terms) throw Error('本轮最多两个成交分散词，空页占一次');
     request.source = source;
     request.month = month;
     if (input.action === 'products') {
-      const found = monthlyTerms(input.monthly, month).find((row) => keywordKey(row.keyword) === keywordKey(keyword));
-      if (!found) throw Error('该词月表查空，不替换新词');
-      request.preferred = found.preferred;
+      const found = monthlyTerms(input.monthly, month, keyword);
+      if (!found.length) throw Error('该词月表查空，不替换新词');
+      request.preferred = found[0].preferred;
+      if (input.monthlyRef)
+        request.purchases = termLeads(found, input.monthlyRef)
+          .map((lead) => lead.conversion)
+          .filter((conversion) => conversion?.share > 0);
       params.keyword = keyword;
     } else {
       request.tool = 'keyword_aba_list';
@@ -413,7 +404,7 @@ function supplyGap(request, input, prior) {
         dateType: 'MONTH',
         keyword,
         exactFlag: true,
-        page: firstPage(),
+        page: params.page,
       };
     }
     return;
@@ -454,21 +445,25 @@ export function salesWindows(db, mode) {
   return windows;
 }
 
+export function listingParams() {
+  return {
+    marketplace: 'US',
+    bestSellingVariant: true,
+    price: { min: limits.minimum_reference_price_usd },
+    orderField: 'total_units',
+    desc: true,
+    page: { cursor: 0, size: usSampling.pageSize },
+    includeFields: [...listingFields],
+  };
+}
+
 // The scheduler owns round IDs and reserve decisions. History includes every dispatched
 // attempt, including failures and unresolved calls. Reusing an observation adds no attempt.
 export function requestUS(input, history = [], windows = {}) {
   const { route = 1, asOf, round = 'initial', group = 'A' } = input;
   if (!validIsoDate(asOf) || !nonemptyStr(round)) throw Error('缺少观察日或轮次');
   const prior = history.filter((row) => row.route === route && row.round === round);
-  const params = {
-    marketplace: 'US',
-    bestSellingVariant: true,
-    price: { min: limits.minimum_reference_price_usd },
-    orderField: 'total_units',
-    desc: true,
-    page: firstPage(),
-    includeFields: [...listingFields],
-  };
+  const params = listingParams();
   const request = { provider: 'sellersprite', tool: 'asin_list', route, group, round, asOf, params };
   const window = () => {
     if (group === 'A' && inRange(windows[route], params.sales)) params.sales.max = windows[route];
@@ -505,7 +500,7 @@ export function requestUS(input, history = [], windows = {}) {
     const shop = input.shop;
     if (!shop?.items?.length) throw Error('缺少符合条件的原始卖家身份');
     const evidence = shop.breakoutItem ? [...shop.items, shop.breakoutItem] : shop.items;
-    if (!chooseShops(evidence, asOf).some((row) => row.id === shop.id && row.name === shop.name)) {
+    if (!shopCandidates(evidence, asOf).shops.some((row) => row.id === shop.id && row.name === shop.name)) {
       throw Error('缺少符合条件的原始卖家身份');
     }
     if (prior.length >= usSampling.shops || prior.some((row) => row.sellerId === shop.id))
@@ -533,9 +528,6 @@ export function requestUS(input, history = [], windows = {}) {
   return request;
 }
 
-const soldRepresentative = (row) =>
-  isRepresentative(row) && Number.isSafeInteger(row.monthlySales) && row.monthlySales > 0;
-
 // Only the caller's checked receipts may fill a missing seller ID. A name
 // match by itself never establishes ownership, or overrides a different ID.
 function directoryRows(page, evidence) {
@@ -558,18 +550,13 @@ function directoryRows(page, evidence) {
   page.independent = [];
   const owned = [];
   for (const row of page.leads) {
-    if (row.sellerId === sellerId && compatible(row) && knownUS(row) && !conflicts.has(row.asin)) {
-      identity.matched++;
-      owned.push(row);
-    } else if (
-      noId(row) && validAsin(row.asin) && knownUS(row) && compatible(row) &&
-      supported.has(row.asin) && !conflicts.has(row.asin)
-    ) {
-      identity.verified++;
+    const missing = noId(row);
+    const linked = missing ? validAsin(row.asin) && supported.has(row.asin) : row.sellerId === sellerId;
+    if (linked && knownUS(row) && !conflicts.has(row.asin)) {
+      identity[missing ? 'verified' : 'matched']++;
       owned.push(row);
     } else {
-      if (noId(row)) identity.missing++;
-      else identity.mismatched++;
+      identity[missing ? 'missing' : 'mismatched']++;
       if (match(row, params) && soldRepresentative(row)) page.independent.push(row);
     }
   }
@@ -578,7 +565,7 @@ function directoryRows(page, evidence) {
 
 export function readUS(request, body, evidence = []) {
   const { tool, params, route, group } = request;
-  const items = itemsOf(body);
+  const items = tool === 'keyword_aba_list' ? termRows(body) : itemsOf(body);
   if (params.page && (Number(body.page?.cursor) !== params.page.cursor || body.page?.truncated))
     throw Error('回执页码不符或已截断');
   if (tool === 'keyword_aba_list' && (body.dateType !== params.dateType || (params.date && body.date !== params.date)))
@@ -595,14 +582,13 @@ export function readUS(request, body, evidence = []) {
   const page = { request, status: items.length ? 'observed' : 'empty', rows: [], leads: items, nextCursor: null };
   if (tool !== 'asin_list') {
     if (tool === 'keyword_aba_list') {
-      const terms = termRows(body);
-      page.issues = terms
+      page.issues = items
         .filter((row) => row.issue)
         .map(({ index, issue, originals }) => ({ index, issue, originals }));
       page.leads =
         route === 3
-          ? monthlyTerms(body, request.month).filter((row) => keywordKey(row.keyword) === keywordKey(params.keyword))
-          : terms.filter((row) => row.keyword && knownUS(row)).map((row) => ({ ...row, period: body.date }));
+          ? monthlyTerms(body, request.month, params.keyword, items)
+          : items.filter((row) => row.keyword && knownUS(row)).map((row) => ({ ...row, period: body.date }));
       if (items.length && !page.leads.length) page.status = page.issues.length ? 'missing' : 'no_match';
     }
     return page;
@@ -623,11 +609,14 @@ export function readUS(request, body, evidence = []) {
     owned = matched;
     page.identity = { missing, unexpected };
   }
-  const eligible = owned.filter((row) => match(row, params));
-  page.rows = eligible.filter(soldRepresentative);
   // A product with no attributable sales can still match independent ABA
   // purchase evidence. Never relax the sales filter of a targeted query.
-  page.awaitingPurchase = eligible.filter((row) => !page.rows.includes(row));
+  page.awaitingPurchase = [];
+  for (const row of owned) {
+    if (!match(row, params)) continue;
+    if (params.sales || soldRepresentative(row)) page.rows.push(row);
+    else page.awaitingPurchase.push(row);
+  }
   if (items.length && !page.rows.length) {
     const absent =
       (route === 2 ? page.identity.missing : page.identity?.missing.length) ||

@@ -2,7 +2,6 @@ import { digest } from './receipts.mjs';
 import { compareCards } from './score.mjs';
 import { meetsFloor } from './sourcing.mjs';
 import { evidenceStamp, verified } from './review.mjs';
-import { get } from './progress.mjs';
 import { historicalStops, stopped } from './pool.mjs';
 import { nonemptyStr as text } from '../src/utils/objects.mjs';
 
@@ -44,12 +43,12 @@ export function ranked(batch, states) {
   return cards;
 }
 
-export function collect(batch, db, ledger, root, at = Date.now(), brief = false, previous) {
+export function collect(batch, states, ledger, root, at = Date.now(), brief = false, previous) {
   const cards = [],
     pending = [];
   let stops;
   for (const member of Object.values(batch.members)) {
-    const card = member.id && get(db, member.id);
+    const card = states.get(member.id);
     if (!card || card.step !== 'preview' || member.wait) continue;
     try {
       const item = batch.list.items[card.asin];
@@ -71,25 +70,32 @@ export function collect(batch, db, ledger, root, at = Date.now(), brief = false,
       pending.push({ id: card.id, reason: e.message });
     }
   }
-  return { cards: ranked(batch, cards), pending };
+  return { cards: ranked(batch, cards), pending, states };
 }
 
-const observation = (batch) => batch.started + 120 * 60_000;
+const observation = (batch, minutes = 120) => batch.started + minutes * 60_000;
 const identity = (c) => digest([c.id, c.revision, c.review?.hash, c.review?.approved]);
 
-// Keep the active versions and one observation point. A new approval can
-// never borrow an earlier version's first display. Reads alone do not mark
-// an entry as seen. A withdrawn revision no longer fills a slot.
-function countAt120(batch, at) {
-  const point = observation(batch);
-  if (at < point) return null;
-  return batch.at120 ?? Object.values(batch.publication ?? {}).filter(
-    (row) => row.reviewed <= point && (row.until == null || row.until >= point)
-  ).length;
+// Save counts before replacement. A later withdrawal must not erase what
+// was valid at a past cutoff. Early closure is explicitly dated.
+function checkpoints(batch, at, frozen) {
+  const counts = { ...batch.checkpoints };
+  for (const minutes of [30, 60, 120]) {
+    const point = observation(batch, minutes);
+    if (frozen && at <= point) counts[minutes] = { ...frozen, ...(at < point && { frozenAt: at }) };
+    else if (point <= at && !counts[minutes]) {
+      const valid = Object.values(batch.publication ?? {}).filter(
+        row => row.reviewed <= point && (row.until == null || row.until >= point)
+      );
+      const visible = valid.filter(row => row.visible != null && row.visible <= point).length;
+      counts[minutes] = { reviewed: valid.length, visible, registered: 0 };
+    }
+  }
+  return counts;
 }
 
 export function publish(batch, cards, at, visible = false) {
-  if (at > observation(batch)) batch.at120 ??= countAt120(batch, at);
+  batch.checkpoints = checkpoints(batch, at - 1); // Changes at the cutoff itself still count.
   const next = {};
   for (const card of cards) {
     const key = identity(card);
@@ -101,21 +107,25 @@ export function publish(batch, cards, at, visible = false) {
     next[key] = row;
   }
   batch.publication = next;
-  if (at === observation(batch)) batch.at120 = cards.length;
 }
 
 export function milestones(batch, cards, at) {
   const rows = cards ? cards.map((c) => batch.publication?.[identity(c)]) : Object.values(batch.publication ?? {});
   const times = (field) => rows.map((r) => r?.[field]).filter(Number.isFinite).sort((a, b) => a - b);
   const reviewed = times('reviewed'), visible = times('visible');
+  const observationAt = observation(batch);
+  const counts = batch.aborted ? checkpoints(batch, batch.aborted.at, { reviewed: 0, visible: 0, registered: 0 })
+    : checkpoints(batch, at);
   return {
     reviewed, visible,
     firstReviewed: reviewed[0] ?? null,
     fifthReviewed: reviewed[4] ?? null,
     firstVisible: visible[0] ?? null,
     fifthVisible: visible[4] ?? null,
-    observationAt: observation(batch),
-    validAt120: at === observation(batch) && cards ? cards.length : countAt120(batch, at),
+    ...(!cards && { checkpoints: counts }),
+    observationAt,
+    validAt120: at < observationAt ? null : at === observationAt && cards ? cards.length :
+      batch.at120 ?? counts[120]?.reviewed ?? null,
   };
 }
 
@@ -128,6 +138,7 @@ export function report(batch, { cards, pending }, at = batch.started, failure) {
       asin,
       id: m.id ?? null,
       outcome: m.done ?? (m.wait ? 'waiting' : 'unfinished'),
+      ...(m.reenter && { standby: true }),
       reason: m.wait ?? m.lead?.reason ?? pending.find((p) => p.id === m.id)?.reason ?? null,
       ...(m.lead && { lead: m.lead }),
       resumeWhen: m.resumeWhen ?? null,
@@ -181,14 +192,14 @@ export function register(db, batch, projected, artifact, at) {
   if (projected.cards.some((c) => c.supply?.offers.some((q) =>
     q.valid && q.expiresAt && Date.parse(q.expiresAt) < at))) throw Error('登记时采购证据已失效');
   const onTime = at <= batch.deadline;
-  const withinObservation = at <= observation(batch);
+  const counts = checkpoints(batch, at, { reviewed: count, visible: projected.timing.visible.length, registered: formal });
   return {
     ...projected,
     registered: true,
     checkedAt: at,
     closeReason: projected.closeReason ?? (count >= batch.target ? '已达目标' :
       at >= batch.deadline ? '授权到期' : batch.exhausted),
-    timing: { ...projected.timing, validAt120: withinObservation ? count : countAt120(batch, at) },
+    timing: { ...projected.timing, checkpoints: counts, validAt120: batch.at120 ?? counts[120].reviewed },
     firstVisible: projected.timing.firstVisible,
     elapsedMs: at - batch.started,
     firstVerified: formal ? at : null,
@@ -199,8 +210,8 @@ export function register(db, batch, projected, artifact, at) {
     onTimeRed: onTime ? projected.red : 0,
     onTimeOrdinary: onTime ? projected.ordinary : 0,
     formalDeliveries: formal,
-    formalAt120: withinObservation ? formal : 0,
-    formalAfter120: withinObservation ? 0 : formal,
+    formalAt120: counts[120].registered,
+    formalAfter120: formal - counts[120].registered,
   };
 }
 

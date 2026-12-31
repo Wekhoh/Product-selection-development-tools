@@ -1,11 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { cpSync, lstatSync, mkdirSync } from 'node:fs';
+import { cpSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { SelectionStore } from '../src/store.mjs';
 import { OpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { requestKeys } from '../src/provider-lookups.mjs';
 import { digest } from './receipts.mjs';
+import { sha256Hex } from '../src/utils/objects.mjs';
+
+export function receiptImage(root) {
+  const file = 'receipt.png';
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  writeFileSync(resolve(root, file), bytes);
+  return { file, sha256: sha256Hex(bytes) };
+}
 
 export function copyRuntime(cwd, includeFixtures = false) {
   for (const part of ['src', 'lean']) {
@@ -36,10 +44,29 @@ export function isolatedHost(cwd) {
 
 // Historical and failure examples use the same in-memory columns as dispatch.
 // No files, provider configuration, billing policy or old samples are loaded.
-export function memoryLedger() {
+export function memoryStore() {
   const store = new SelectionStore(':memory:');
   new OpenAiBudgetLedger(store, { testMode: true });
-  return store.db;
+  return store;
+}
+
+export function memoryLedger() {
+  return memoryStore().db;
+}
+
+// Simulate only the connector. Queue tests choose exactly when to run beforeSend.
+export function mockClient(callTool, methods) {
+  return { supports: () => true, validate() {}, close() {}, callTool, ...methods };
+}
+
+// A normal response counts as sent only after the real dispatch check.
+export function immediateClient(reply, methods) {
+  const sent = [];
+  return mockClient((tool, params, { beforeSend }) => {
+    beforeSend();
+    sent.push(tool);
+    return reply(tool, params, sent.length);
+  }, { sent, ...methods });
 }
 
 export function saveReceipt(db, day, tool, params, body, { provider = 'sellersprite', date = day, ...extra } = {}) {

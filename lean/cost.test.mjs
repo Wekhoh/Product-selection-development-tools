@@ -182,34 +182,28 @@ test('missing and invalid inputs stay unresolved, including an uncalibrated seco
 
 test('the 365-day leaf and its own department fallback share one return rate, sibling records cannot substitute', () => {
   using db = memoryLedger();
-  function addReport(node, ratioComparison, days = 365, day = '2026-12-01', status = 'completed') {
+  const leaf = '11111:22222', day = '2026-12-01';
+  const read = (returns) => costFacts(db, { asin, returns, nodeIdPath: leaf });
+  function report(node, ratioComparison, days = 365, date = day, status = 'completed') {
     const body = { nodePath: node, days, ratioComparison, dataStatus: ratioComparison ? 'OK' : 'NO_DATA' };
-    saveReceipt(db, day, 'category_demand_report', { days, node_paths: [node] }, body, { status });
+    return saveReceipt(db, date, 'category_demand_report', { days, node_paths: [node] }, body, { status });
   }
-  addReport('11111:22222', { returnRatio: 0, avgReturnRatio: 7 });
-  addReport('11111:22222', { returnRatio: null, avgReturnRatio: 7 });
-  addReport('11111:33333', { returnRatio: 2 });
-  addReport('11111:22222', { returnRatio: 2 }, 30);
-  addReport('11111:22222', null);
-  addReport('11111', { returnRatio: 4, avgReturnRatio: 7 });
-  addReport('11111:22222', null, 365, '2025-12-01');
-  addReport('11111:22222', null, 365, '2026-12-01', 'failed');
-  addReport('11111:22222', { avgReturnRatio: 7 });
-  const read = (returns) => costFacts(db, { asin, returns, nodeIdPath: '11111:22222' });
-  assert.equal(read(1).returnRate, 0);
-  assert.equal(read(2).returnRate, 0.07);
-  assert.throws(() => read(3), /类目/);
-  assert.throws(() => read(4), /365/);
-  const fallback = read([5, 6]).returnEvidence;
+  assert.equal(read(report(leaf, { returnRatio: 0, avgReturnRatio: 7 })).returnRate, 0);
+  assert.equal(read(report(leaf, { returnRatio: null, avgReturnRatio: 7 })).returnRate, 0.07);
+  assert.throws(() => read(report('11111:33333', { returnRatio: 2 })), /类目/);
+  assert.throws(() => read(report(leaf, { returnRatio: 2 }, 30)), /365/);
+  const missing = report(leaf, null);
+  const department = report('11111', { returnRatio: 4, avgReturnRatio: 7 });
+  const fallback = read([missing, department]).returnEvidence;
   assert.equal(fallback.value, 0.07);
-  assert.equal(fallback.source_id.id, 6);
-  assert.equal(fallback.missing_leaf_receipt.id, 5);
-  assert.equal(read(6).returnRate, null);
-  assert.throws(() => read([7, 6]), /观察日/);
-  assert.throws(() => read([8, 6]), /未成功/);
-  assert.equal(read([9, 6]).returnRate, null);
-  const latest = (lastUpdatedTime, market = 'US') => saveReceipt(db, '2026-12-01', 'category_demand_report',
-    { days: 365, node_paths: ['11111:22222'] }, { lastUpdatedTime, market, ratioComparison: { returnRatio: 4 } });
+  assert.equal(fallback.source_id.id, department);
+  assert.equal(fallback.missing_leaf_receipt.id, missing);
+  assert.equal(read(department).returnRate, null);
+  assert.throws(() => read([report(leaf, null, 365, '2025-12-01'), department]), /观察日/);
+  assert.throws(() => read([report(leaf, null, 365, day, 'failed'), department]), /未成功/);
+  assert.equal(read([report(leaf, { avgReturnRatio: 7 }), department]).returnRate, null);
+  const latest = (lastUpdatedTime, market = 'US') => saveReceipt(db, day, 'category_demand_report',
+    { days: 365, node_paths: [leaf] }, { lastUpdatedTime, market, ratioComparison: { returnRatio: 4 } });
   const time = '2025-06-21T16:00:00Z';
   assert.partialDeepStrictEqual(read(latest(time)).returnEvidence,
     { value: 0.04, lastUpdatedTime: time, observedAt: '2026-12-01T00:00:00.000Z' });

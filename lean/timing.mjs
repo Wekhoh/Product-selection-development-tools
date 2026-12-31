@@ -1,6 +1,8 @@
-import { readStatus } from './receipts.mjs';
+import { readResults } from './receipts.mjs';
+import { MICROS_PER_CENT } from '../src/openai/pricing.mjs';
 import { evidenceRecords } from './review.mjs';
 import { milestones } from './delivery.mjs';
+import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 
 // Spans are observations, not workflow decisions. A finished call can arrive
 // after another card advanced. Append locally without changing either question.
@@ -53,30 +55,37 @@ export function timingStats(batch, until = Date.now()) {
       bucket.push({ kind, start: Math.max(start, batch.started), end: Math.min(stop, end) });
   }
   for (const { kind, start, end } of batch.spans ?? []) add(calls, kind, start, end);
-  for (const { asin, op, at, step, correct, done } of batch.events) {
+  for (const { asin, op, at, step, correct, done, queued, admitted, reopened, selected, comparisonOnly } of batch.events) {
     if (at > end) continue;
-    const begin = (kind) => {
-      if (!open.has(kind + asin)) open.set(kind + asin, { kind, start: at });
+    const begin = (kind, key = asin) => {
+      if (!open.has(kind + key)) open.set(kind + key, { kind, start: at });
     };
-    const finish = (...kinds) => {
-      for (const kind of kinds) {
-        const key = kind + asin;
-        if (open.has(key)) add(windows, kind, open.get(key).start, at);
-        open.delete(key);
-      }
+    const endWindow = (kind, subject = asin) => {
+      const key = kind + subject;
+      if (open.has(key)) add(windows, kind, open.get(key).start, at);
+      open.delete(key);
     };
-    if (op === 'pause' && !open.has('pause')) open.set('pause', { kind: 'pause', start: at });
-    if ((recovered.has(op) || op === 'closeStopped') && open.has('pause')) {
-      add(windows, 'pause', open.get('pause').start, at);
-      open.delete('pause');
-    }
+    const finish = (...kinds) => kinds.forEach(kind => endWindow(kind));
+    if (op === 'pause') begin('pause', '');
+    if (recovered.has(op) || op === 'closeStopped') endWindow('pause', '');
     if (op === 'take') begin('lease');
-    if (op === 'release' || op === 'answer') finish('lease');
+    if (op === 'release' || op === 'answer' || op === 'wait') finish('lease');
+    // New comparisons also cover implicit identification. A change alone
+    // restores eligibility only. Older resume events started work at once.
+    for (const subject of [...(reopened ? selected : []), ...(admitted ?? [])]) {
+      endWindow('wait', subject);
+      begin('investigation', subject);
+      if (admitted?.includes(subject) || reopened?.[subject]) begin('rework', subject);
+    }
+    if (comparisonOnly) continue;
     if (op === 'identify' || op === 'resume') {
       finish('wait');
       begin('investigation');
     }
-    if (correct) {
+    if (queued) {
+      finish('review');
+      begin('wait');
+    } else if (correct) {
       finish('review');
       begin('investigation');
       begin('rework');
@@ -89,8 +98,7 @@ export function timingStats(batch, until = Date.now()) {
     if (op === 'wait' || op === 'withdraw' || op === 'finish' || done || step === 'preview' || step === 'closed')
       finish('investigation', 'rework', 'review');
     if (op === 'wait' || op === 'withdraw') begin('wait');
-    if (op === 'restore') finish('wait');
-    if (op === 'finish' || done) finish('wait');
+    if (op === 'restore' || op === 'finish' || done) finish('wait');
   }
   const summarize = (rows) =>
     Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.kind)).map(([kind, group]) =>
@@ -123,36 +131,33 @@ export function spending(batch, ledger, reads, cards = []) {
   const meter = (unit) => ({ unit, attempts: 0, completed: 0, failed: 0, held: 0, not_sent: 0,
     known: 0, discovery: 0, reused: 0 });
   const result = { sellersprite: meter('points'), sif: meter('units'), sp_api: meter('free'),
-    luna: meter('USD micros'), balances: 0 };
+    luna: meter('USD micros'), balances: 0, sent: 0 };
   const owned = new Set();
-  const api = bookings.size && ledger.prepare(`SELECT rowid id,provider,ss_mcp_units ss,sif_units sif
-    FROM api_request_ledger WHERE attempt_id=?`);
-  const model = batch.dispatches.some((d) => d.provider === 'luna') && ledger.prepare(`SELECT status,usage_cost_micros cost,confirmed_zero_charge free,
+  const api = readResults(ledger, [...bookings.keys()].filter(key => bookings.get(key).provider !== 'luna'), true);
+  const model = batch.dispatches.some(d => d.provider === 'luna') && ledger.prepare(`SELECT attempt_id id,
+    CASE status WHEN 'completed' THEN 'completed' WHEN 'failed_known' THEN 'failed'
+      WHEN 'not_submitted' THEN 'not_sent' ELSE 'held' END status,
+    coalesce(usage_cost_micros,nullif(posted_billed_cents,0) * ?,
+      CASE WHEN confirmed_zero_charge OR status='not_submitted' THEN 0 END) units,
+    http_status IS NOT NULL OR provider_response_id IS NOT NULL OR original_body_sha256 IS NOT NULL received,
     CASE WHEN json_valid(usage_json) THEN usage_json->>'$.output_tokens_details.reasoning_tokens' END reasoning
     FROM openai_request_ledger WHERE attempt_id=?`);
   for (const [attempt, { provider, step }] of bookings) {
     const current = result[provider];
-    let status, units;
-    if (provider === 'luna') {
-      const row = model.get(attempt);
-      owned.add(attempt);
-      status = row?.status === 'completed' ? 'completed' : row?.status === 'failed_known' ? 'failed' : 'held';
-      units = row?.cost ?? (row?.free ? 0 : null);
-      const reasoning = row?.reasoning;
-      if (Number.isSafeInteger(reasoning)) {
-        current.reasoningTokens = (current.reasoningTokens ?? 0) + reasoning;
-        current.meteredResponses = (current.meteredResponses ?? 0) + 1;
-      }
-    } else {
-      const row = api.get(attempt);
-      if (row?.provider === provider) {
-        owned.add(row.id);
-        status = readStatus(ledger, row.id, provider);
-        units = provider === 'sellersprite' ? row.ss : provider === 'sif' ? row.sif : 0;
-      }
+    const row = provider === 'luna' ? model.get(MICROS_PER_CENT, attempt) :
+      api.get(attempt)?.provider === provider ? api.get(attempt) : null;
+    if (row) owned.add(row.id);
+    const { status: recorded, units, reasoning, received } = row ?? {};
+    if (Number.isSafeInteger(reasoning)) {
+      current.reasoningTokens = (current.reasoningTokens ?? 0) + reasoning;
+      current.meteredResponses = (current.meteredResponses ?? 0) + 1;
     }
-    if (!['not_sent', 'failed', 'completed'].includes(status) || !Number.isSafeInteger(units) || units < 0)
-      status = 'held';
+    const valid = Number.isSafeInteger(units) && units >= 0;
+    const status = valid && recorded !== 'requested' ? recorded : 'held';
+    // A reply or bound debit proves a send even while its total cost is disputed.
+    // A reservation or zero-cost settlement alone leaves the send unknown.
+    if (status !== 'not_sent' && result.sent != null)
+      result.sent = received || recorded === 'completed' || (valid && units > 0) ? result.sent + 1 : null;
     if (step === 'balance') {
       result.balances++;
       if (status !== 'held' && units === 0) continue;
@@ -209,29 +214,42 @@ export function outcomes(db, batch, elapsedMs, costs = batch.final?.spending ?? 
     .all('feedback/' + batch.id + '/*').map(({ answer }) => JSON.parse(answer))
     .filter((note) => formal && note.report === final.hash);
   const choices = new Map(notes.filter((n) => n.choice).map((n) => [n.id, n.choice]));
-  const pursue = [...choices.values()].filter((v) => v === '值得深究').length;
+  const pursue = choices.size ? [...choices.values()].filter((v) => v === '值得深究').length : null;
   const corrections = notes.filter((n) => n.correction);
   const feedback = { choices: Object.fromEntries(choices), unlabelled: cards.length - choices.size,
+    coverage: cards.length ? choices.size / cards.length : null,
     corrections, effort: notes.findLast((n) => n.effort)?.effort ?? null };
   const resolvedOutcome = (done) => done && !done.startsWith('pending_');
-  const shown = new Set(), started = new Map(), ended = new Map(), routes = new Map();
+  const shown = new Set(), started = new Map(), ended = new Map(), routes = new Map(), ages = new Map(), pool = new Map();
+  const add = (groups, key, asin) => {
+    if (!groups.has(key)) groups.set(key, new Set());
+    groups.get(key).add(asin);
+  };
   let unconfirmed = 0, rework = 0, resumptions = 0;
   for (const e of batch.events) {
-    if (e.correct || (e.op === 'reconsider' && ended.has(e.asin))) {
+    for (const child of Object.keys(e.reopened ?? {})) {
+      rework++;
+      ended.delete(child);
+    }
+    if (e.correct || (e.op === 'reconsider' && !e.comparisonOnly && ended.has(e.asin))) {
       rework++;
       ended.delete(e.asin);
     }
-    if (recovered.has(e.op) || ['restore', 'resume', 'reconsider'].includes(e.op)) resumptions++;
+    if (recovered.has(e.op) || e.op === 'restore' || (!e.comparisonOnly && ['resume', 'reconsider'].includes(e.op)))
+      resumptions++;
+    if (e.reopened) resumptions += e.selected.filter(child => started.has(child)).length;
     if (e.op === 'compare') {
       if (!e.display) { unconfirmed++; continue; }
       for (const [i, asin] of e.shown.entries()) {
-        shown.add(asin);
-        if (e.selected.includes(asin) && !started.has(asin)) started.set(asin, e.at);
-        for (const [route, , independent] of e.origins[i]) {
-          if (independent) continue;
-          if (!routes.has(route)) routes.set(route, new Set());
-          routes.get(route).add(asin);
+        if (!shown.has(asin)) {
+          const [age, fresh] = e.cohort?.[i] ?? [];
+          add(ages, age == null || age < 0 ? 'unknown' :
+            age <= BUSINESS_THRESHOLDS.newcomer_max_age_days ? 'newcomer' : 'mature', asin);
+          add(pool, fresh == null ? 'unknown' : fresh ? 'fresh' : 'reserve', asin);
+          shown.add(asin);
         }
+        if (e.selected.includes(asin) && !started.has(asin)) started.set(asin, e.at);
+        for (const [route, , independent] of e.origins[i]) if (!independent) add(routes, route, asin);
       }
     }
     if (e.step === 'closed' && resolvedOutcome(e.done)) ended.set(e.asin, e.at);
@@ -245,8 +263,8 @@ export function outcomes(db, batch, elapsedMs, costs = batch.final?.spending ?? 
     resolved.add(member.key);
     investigations.push({ asin, elapsedMs: at - started.get(asin), result: delivered.has(asin) ? 'verified' : member.done });
   }
-  const byRoute = Object.fromEntries([...routes].map(([route, items]) => [route, {
-    shown: items.size, selected: items.intersection(new Set(started.keys())).size, registered: items.intersection(delivered).size,
+  const coverage = groups => Object.fromEntries([...groups].map(([key, items]) => [key, {
+    shown: items.size, selected: items.intersection(started).size, registered: items.intersection(delivered).size,
   }]));
   const registered = formal ? cards.length : 0;
   const timing = final?.timing ?? (batch.publication && milestones(batch));
@@ -258,13 +276,15 @@ export function outcomes(db, batch, elapsedMs, costs = batch.final?.spending ?? 
   const per = (n) => !costs || !n ? null : Object.fromEntries(['sellersprite', 'sif', 'luna'].map((name) =>
     [name, costs[name].held ? null : costs[name].known / n]));
   return {
-    mode: batch.mode, coverage: { shown: shown.size, selected: started.size, unconfirmed, byRoute,
+    mode: batch.mode, onlyNew: batch.rules ? batch.rules.onlyNew === true : null,
+    coverage: { unit: 'child', shown: shown.size, selected: started.size, unconfirmed,
+      byRoute: coverage(routes), byAge: coverage(ages), byPool: coverage(pool),
       previouslyPassed: earlierPasses(db, batch, delivered) },
     milestonesMs: { reviewed: fromStart(timing?.reviewed), visible: fromStart(timing?.visible),
       registered: formal ? final.checkedAt - batch.started : null },
-    investigations, resolved: resolved.size, rework, resumptions, feedback, registered, qualified, pursue,
+    investigations, resolved: resolved.size, rework, resumptions, feedback, registered, qualified, pursue, pursuitUnit: 'card',
     perHour: { qualified: rate(qualified), resolved: unconfirmed ? null : rate(resolved.size),
-      pursue: choices.size ? rate(pursue) : null },
+      pursue: rate(pursue) },
     spending: costs ?? null, perRegistered: per(registered), perQualified: per(qualified), perPursue: per(pursue),
   };
 }

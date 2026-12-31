@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { BUSINESS_THRESHOLDS as rules, BARE_GOODS_DISCLOSURE_ZH } from '../src/business-thresholds.mjs';
 import { validEvidenceDate } from '../src/utils/dates.mjs';
@@ -111,7 +111,7 @@ function settlement(record, subtotal) {
 }
 
 function basket(root, spec, selection, record, cache) {
-  const { lines, extras = [], coreEvidence } = selection;
+  const { lines, extras = [] } = selection;
   const parts = new Map(spec.components.map((part) => [part.id, part]));
   check(
     parts.size === spec.components.length && [...parts.values()].every((p) => nonemptyStr(p.id) && count(p.perSet)),
@@ -127,9 +127,8 @@ function basket(root, spec, selection, record, cache) {
   );
   const rows = new Map(record.rows.map((row) => [row.sku, row]));
   check(rows.size === lines.length, 'duplicate_sku');
-  check(rows.has(coreEvidence?.sku) && nonemptyStr(coreEvidence.source), 'core_evidence');
-  check(typeof coreEvidence.sameUnit === 'boolean', 'confirm_core_and_sales_unit');
   let sets = Infinity;
+  let selfAssembly = lines.length > 1;
   let subtotal = toBigRat(0);
   for (const line of lines) {
     const row = rows.get(line.sku);
@@ -147,6 +146,7 @@ function basket(root, spec, selection, record, cache) {
     const quantity = Math.ceil(Math.max(needed, row.moq ?? 1) / row.multiple) * row.multiple;
     check(row.qty === quantity && Number.isSafeInteger(row.qty * row.pieces), 'quantity');
     sets = Math.min(sets, Math.floor((row.qty * row.pieces) / part.perSet));
+    if (part.perSet > row.pieces) selfAssembly = true;
     parts.delete(line.id);
     // One billed SKU can contain the main item and its factory-packed accessories.
     // Do not invent a second checkout row or treat missing parts as included.
@@ -195,22 +195,97 @@ function basket(root, spec, selection, record, cache) {
     sets,
     lineTotalCny: ratToNumber(subtotal),
     factoryComplete: !extras.length,
-    selfAssembly: lines.length > 1 || record.rows.some((row) =>
-      spec.components.find((part) => part.id === row.id).perSet > row.pieces),
+    selfAssembly,
     extraCnyPerSet: ratToNumber(extra),
     goodsCnyPerSet: ratToNumber(addBigRat(factoryUnit, extra)),
   };
 }
 
-// The operator judges compatibility from the originals. The saved readback
-// binds that choice to the actual SKU, selected quantities and same checkout.
-export function quote({ root, spec, selection, receipt, window } = {}, cache) {
-  const pending = { valid: false, status: 'pending', sets: 0, goodsCnyPerSet: null, selection, receipt };
-  if (selection?.grade === 'red' && nonemptyStr(selection.mismatch) && nonemptyStr(selection.reason)) {
-    return { ...pending, status: 'mismatch', issue: selection.reason };
-  }
+// Validate physical checkout facts independently of the later fit judgment.
+function checkout(root, spec, selection, record, window, cache) {
+  const { observedAt, expiresAt, ui, attributes = [], aliases = [] } = record;
+  check(record.specHash === specKey(spec) && nonemptyStr(record.factory) && nonemptyStr(record.offer) &&
+    record.offer === selection.offer && record.factory === selection.factory, 'binding');
+  check([window?.start, window?.end, observedAt].every(instant) &&
+    Date.parse(window.start) <= Date.parse(observedAt) && Date.parse(observedAt) <= Date.parse(window.end) &&
+    (expiresAt == null || (instant(expiresAt) && Date.parse(expiresAt) >= Date.parse(window.end))), 'window');
+  check(ui?.loggedIn === true && ui.selectedVisible === true && ui.settlementVisible === true &&
+    ui.blurred === true && ui.applied === true && ui.destination === '广东深圳' &&
+    count(ui.width) && ui.width >= rules.min_1688_viewport_width_px &&
+    count(ui.height) && ui.height >= rules.min_1688_viewport_height_px, 'checkout');
+  check(Array.isArray(aliases) && aliases.every(nonemptyStr), 'factory');
+  check(Array.isArray(attributes) && attributes.every(a => nonemptyStr(a?.name) && nonemptyStr(a.value)), 'attributes');
+  const docs = selection.documents ?? [];
+  check(Array.isArray(docs) && new Set(docs.map(d => d.name)).size === docs.length &&
+    docs.every(d => attributes.filter(a => a.name === d.name).length === 1 &&
+      [d.image, d.obtained, d.applies].every(nonemptyStr)), 'document_scope');
+  original(root, record.screen, true, cache);
+  return basket(root, spec, selection, record, cache);
+}
+
+export function verifyCheckoutImages(root, spec, material, offer, cache) {
+  check(material?.target?.asin === spec.asin && material.results.length &&
+    material.details.some(d => d.offer === offer), '缺目标原图、采购结果页或同页备选');
+  for (const ref of [material.target, ...material.results, ...material.details]) original(root, ref, true, cache);
+}
+
+// The batch has consumed the live proof. Persist just the redacted source,
+// keyed by its contents. A failed commit can verify the identical file again.
+export function saveCheckout(root, spec, input, window, material, judgment) {
+  const { offer, factory, rows, currency, freightCny } = input;
+  check(currency === 'CNY' && (freightCny == null || (Number.isFinite(freightCny) && freightCny >= 0)), 'currency');
+  const specHash = specKey(spec);
+  check(!input.specHash || input.specHash === specHash, 'binding');
+  check(Array.isArray(rows) && rows.length, 'rows');
+  const record = { ...input, specHash };
+  // Take identity and quantity from the controls. Only enrich them with
+  // settlement details before basket checks the two sources by SKU.
+  const selected = input.ui?.selected;
+  check(Array.isArray(selected), 'selected_row');
+  const billed = new Map(rows.map(row => [row.sku, row]));
+  const lines = selected.map(control => {
+    const row = billed.get(control?.sku);
+    check(control && row, 'selected_row');
+    const { id, sku, qty } = control;
+    const { unit, unitCny, included, photo } = row;
+    return { id, sku, qty, unit, unitCny, included, photoSha256: photo?.sha256 };
+  });
+  const selection = { ...judgment, offer, factory, lines };
+  const cache = new Map();
+  verifyCheckoutImages(root, spec, material, offer, cache);
+  checkout(root, spec, selection, record, window, cache);
+  const bytes = canonicalJson(record);
+  const sha256 = sha256Hex(bytes);
+  const receipt = { file: 'checkout-' + sha256 + '.json', sha256 };
   try {
-    check(['green', 'yellow'].includes(selection?.grade) && nonemptyStr(selection.reason), 'match');
+    writeFileSync(resolve(root, receipt.file), bytes, { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  original(root, receipt);
+  return { receipt, selection };
+}
+
+// Keep the full page record local to this read. Only the checked offer is
+// persisted. A fresh review projects its blind evidence from the same parse.
+const offerFields = [
+  'specHash', 'offer', 'factory', 'observedAt', 'expiresAt', 'screen', 'rows',
+  'firstOrder', 'paidGoodsCny', 'firstDiscountCny', 'freightCny',
+];
+
+export function quote(input, cache) {
+  return quoteEvidence(input, cache).result;
+}
+
+export function quoteEvidence({ root, spec, selection, receipt, window } = {}, cache) {
+  const pending = (issue, status = 'pending') => ({
+    result: { valid: false, status, issue, sets: 0, goodsCnyPerSet: null, selection, receipt },
+  });
+  if (receipt && !selection?.grade) return pending('结算已保存，待确认是否同套');
+  const mismatch = selection?.grade === 'red' && nonemptyStr(selection.mismatch) && nonemptyStr(selection.reason);
+  if (mismatch && !receipt) return pending(selection.reason, 'mismatch');
+  try {
+    check(mismatch || (['green', 'yellow'].includes(selection?.grade) && nonemptyStr(selection.reason)), 'match');
     if (selection.grade === 'yellow')
       check([selection.difference, selection.adverse, selection.check].every(nonemptyStr), 'yellow_basis');
     if (selection.priceConflicts != null)
@@ -220,82 +295,33 @@ export function quote({ root, spec, selection, receipt, window } = {}, cache) {
       nonemptyStr(spec?.asin) && count(spec.version) && Array.isArray(spec.components) && spec.components.length,
       'spec'
     );
-    check(nonemptyStr(root), 'evidence_root');
-    root = realpathSync(root);
-    check(root.split(sep).includes('.local'), 'evidence_root');
     const record = JSON.parse(original(root, receipt, false, cache).toString('utf8'));
-    const specHash = specKey(spec);
-    check(
-      record.specHash === specHash &&
-        nonemptyStr(record.factory) &&
-        nonemptyStr(record.offer) &&
-        record.offer === selection.offer &&
-        record.factory === selection.factory,
-      'binding'
-    );
-    const { observedAt, expiresAt, ui } = record;
-    check(
-      [window?.start, window?.end, observedAt].every(instant) &&
-        Date.parse(window.start) <= Date.parse(observedAt) &&
-        Date.parse(observedAt) <= Date.parse(window.end) &&
-        (expiresAt == null || (instant(expiresAt) && Date.parse(expiresAt) >= Date.parse(window.end))),
-      'window'
-    );
-    check(
-      ui?.loggedIn === true &&
-        ui.selectedVisible === true &&
-        ui.settlementVisible === true &&
-        ui.blurred === true &&
-        ui.applied === true &&
-        count(ui.width) &&
-        ui.width >= rules.min_1688_viewport_width_px &&
-        count(ui.height) &&
-        ui.height >= rules.min_1688_viewport_height_px &&
-        ui.destination === '广东深圳',
-      'checkout'
-    );
-    original(root, record.screen, true, cache);
-    const attributes = record.attributes ?? [];
-    check(Array.isArray(attributes) && attributes.every((a) => nonemptyStr(a?.name) && nonemptyStr(a.value)), 'attributes');
-    const values = basket(root, spec, selection, record, cache);
-    const {
-      offer,
-      factory,
-      aliases = [],
-      screen,
-      rows,
-      firstOrder,
-      paidGoodsCny,
-      firstDiscountCny,
-      freightCny,
-    } = record;
-    check(Array.isArray(aliases) && aliases.every(nonemptyStr), 'factory');
-    return {
-      valid: selection.coreEvidence.sameUnit,
-      ...(!selection.coreEvidence.sameUnit && { issue: 'different_core_or_sales_unit' }),
-      status: !selection.coreEvidence.sameUnit ? 'mismatch' : values.basis === 'conservative' ? 'estimated' : 'verified',
-      specHash,
-      unverifiedDocuments: attributes.filter((a) => a.unverifiedDocument === true).map(({ name, value }) => ({ name, value })),
+    const { coreEvidence } = selection;
+    if (!mismatch) {
+      check(record.rows?.some(row => row.sku === coreEvidence?.sku) && nonemptyStr(coreEvidence?.source), 'core_evidence');
+      check(typeof coreEvidence.sameUnit === 'boolean', 'confirm_core_and_sales_unit');
+    }
+    const valid = !mismatch && coreEvidence.sameUnit;
+    const values = checkout(root, spec, selection, record, window, cache);
+    const { attributes = [], aliases = [] } = record;
+    const result = {
+      valid,
+      ...(!valid && { issue: mismatch ? selection.reason : 'different_core_or_sales_unit' }),
+      status: !valid ? 'mismatch' : values.basis === 'conservative' ? 'estimated' : 'verified',
+      ...Object.fromEntries(offerFields.map(key => [key, record[key]])),
+      unverifiedDocuments: attributes.filter(a => a.unverifiedDocument === true ||
+        selection.documents?.some(d => d.name === a.name)).map(({ name, value }) => ({ name, value })),
       selection,
       receipt,
-      offer,
-      factory,
       aliases,
-      observedAt,
-      expiresAt,
-      screen,
-      rows,
-      firstOrder,
-      paidGoodsCny,
-      firstDiscountCny,
-      freightCny,
       disclosure: BARE_GOODS_DISCLOSURE_ZH,
       ...values,
     };
+    return { record, result };
   } catch (err) {
-    if (err instanceof EvidenceGap) return { ...pending, issue: err.message };
+    if (err instanceof EvidenceGap) return pending(err.message);
     if (err.code || err instanceof SyntaxError || err instanceof TypeError)
-      return { ...pending, issue: 'invalid_evidence' };
+      return pending('invalid_evidence');
     throw err;
   }
 }
@@ -444,6 +470,7 @@ export function sourcing(
   const passing = usable.filter((q) => ranges.get(q)?.anyPass);
   const selected = cheapest(passing.length ? passing : usable);
   const result = { selected, checkedFactories: groups.length, factories: counted.length, lower: null, upper: null };
+  if (offers.some(q => q.receipt && !q.selection?.grade)) return { ...result, action: 'wait_quote' };
   if (!selected) return { ...result, action: checkThird ? 'check_third' : 'wait_quote' };
   const range = ranges.get(selected);
   // Missing fees on a different applicable price can still reverse a rejection.

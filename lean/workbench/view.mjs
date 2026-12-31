@@ -10,6 +10,7 @@ const cny = (v) => (Number.isFinite(v) ? '¥' + number(v) : '—');
 const percent = (v) => (Number.isFinite(v) ? number(v * 100) + '%' : '—');
 const signedUsd = (v) => !Number.isFinite(v) ? '—' : (v > 0 ? '+' : v < 0 ? '−' : '') + usd(Math.abs(v));
 const floor = policy.pre_ad_margin_floor * 100 + '%';
+const line = (parts) => parts.filter(Boolean).join(' · ');
 function range(values, fmt) {
   if (!values.length || !values.every(Number.isFinite)) return '—';
   return [...new Set([fmt(Math.min(...values)), fmt(Math.max(...values))])].join('–');
@@ -26,6 +27,11 @@ function photo({ type, label, data }) {
   )
     throw Error('仅可读取已核对的本地商品图和结算图');
   return { type, label, bytes, mime: 'image/' + parts[1] };
+}
+
+function orderLine({ sku, qty, unit, unitCny, moq }) {
+  const minimum = moq ? '起订 ' + moq + unit : '最低起订量未确认';
+  return `${sku} · ${qty}${unit} × ${cny(unitCny)}，${minimum}`;
 }
 
 function order({ selected: q, comparison, checkedFactories, factories, exhaustion }) {
@@ -48,18 +54,7 @@ function order({ selected: q, comparison, checkedFactories, factories, exhaustio
     coreEvidence: s.coreEvidence && [s.coreEvidence.sku, s.coreEvidence.source].map(sanitizeDiagnosticText).join(' · '),
     samples: [sanitizeDiagnosticText(s.check), estimate && '确认所选规格按本次数量复购的裸货金额'].filter(Boolean),
     estimateLabel,
-    sku: q.rows
-      .map(
-        (r) =>
-          r.sku +
-          ' · ' +
-          r.qty +
-          r.unit +
-          ' × ' +
-          cny(r.unitCny) +
-          (r.moq ? '，起订 ' + r.moq + r.unit : '，最低起订量未确认')
-      )
-      .join('；'),
+    sku: q.rows.map(orderLine).join('；'),
     sources: checkedFactories != null && `已核结算 ${checkedFactories} 家，适用独立货源 ${factories} 家` +
       (exhaustion ? '，其余同规格线索已逐项排查' : ''),
     quantities: (q.selfAssembly ? '同厂采购后自行组套，' : '') + q.sets + ' 套，每套裸货' + (estimateLabel ? '估算' : '') + ' ' + cny(q.goodsCnyPerSet),
@@ -108,8 +103,8 @@ function money({ prices, scenarios, facts }) {
     const label = priceLabel(option) + (usable ? '' : '（不适用）');
     const w = s.weightConflict;
     const notes = [
-      !usable && [label + '仅作反证', s.objection?.asin, s.objection?.feature, s.objection?.impact]
-        .map(sanitizeDiagnosticText).filter(Boolean).join(' · '),
+      !usable && line([label + '仅作反证', s.objection?.asin, s.objection?.feature, s.objection?.impact]
+        .map(sanitizeDiagnosticText)),
       pkg?.cm && source + '包裹 ' + pkg.cm.join(' × ') + ' cm' + (Number.isFinite(pkg.kg) ? '，' + pkg.kg + ' kg' : ''),
       w && '净重 ' + w.itemKg + ' kg 高于包重 ' + w.packageKg + ' kg，' +
         (w.displayMatch && w.bracketChanged === false && w.floorChanged === false
@@ -129,14 +124,14 @@ function money({ prices, scenarios, facts }) {
       sale: s.saleUsd,
       pre: s.margin,
       take: s.contributionUsd,
-      headline: [
+      headline: line([
         label,
         usd(s.saleUsd),
         '贡献 ' + usd(s.contributionUsd),
         percent(s.margin),
         usable ? (s.meetsFloor ? '达线' : '未达线') : '仅作反证',
         usable && Number.isFinite(s.costRoomUsd) && '成本余量 ' + signedUsd(s.costRoomUsd),
-      ].filter(Boolean).join(' · '),
+      ]),
     };
   });
   const row = (id, label, key, fmt = usd) => ({
@@ -196,10 +191,10 @@ function priceSummary({ observed, historySummary, peers, temporary }, scenes) {
 }
 
 function parentRanges(observed) {
-  return (observed?.parents ?? []).filter((p) => p.lowUsd !== p.highUsd).map((p) => [
+  return (observed?.parents ?? []).filter((p) => p.lowUsd !== p.highUsd).map((p) => line([
     sanitizeDiagnosticText(p.parent), range([p.lowUsd, p.highUsd], usd),
     p.band === 'crossing' && '跨线', p.band === 'missing' && '部分缺价',
-  ].filter(Boolean).join(' · '));
+  ]));
 }
 
 function purchaseBasis(demand) {
@@ -210,24 +205,24 @@ function purchaseBasis(demand) {
   const provider = source === 'sif' ? 'SIF' : '卖家精灵';
   const sample = source === 'representative_variant' ? '同规格畅销代表月估销 ' + units + ' 件'
     : '本子体近 30 天购买档位' + (display ? ' ' + sanitizeDiagnosticText(display) + '，' : '') + '下限 ' + units + ' 件';
-  return [provider, day, sample, demand.origin?.id && '购买依据原件 ' + demand.origin.id].filter(Boolean).join(' · ');
+  return line([provider, day, sample, demand.origin?.id && '购买依据原件 ' + demand.origin.id]);
 }
 
 function windowBasis(window) {
   const source = { buybox: '购物车价', price: '商品价' }[window.key];
-  return [
+  return line([
     source,
     window.from && window.through && window.from + ' 至 ' + window.through,
     '有效 ' + window.count + ' 天' + (window.windowDays ? '，窗口 ' + window.windowDays + ' 天' : ''),
     window.missingDays > 0 && '缺 ' + window.missingDays + ' 天',
     window.recovered && '缺日按高低两端复算，中位价均为 ' + usd(window.medianUsd),
     !window.recovered && window.boundsUsd && '中位价仅能确定在 ' + range(window.boundsUsd, usd) + '，未采用',
-  ].filter(Boolean).join(' · ');
+  ]);
 }
 
 function priceEvidence(r, target) {
   const window = r.history?.selected;
-  return [
+  return line([
     (target ? '目标 ' : '竞品 ') + r.asin,
     r.tier === 'different' && '有差异仍可比',
     usd(r.usd),
@@ -240,7 +235,7 @@ function priceEvidence(r, target) {
     !window && (statusText[r.status] ?? '缺历史依据'),
     r.history?.snapshots?.filter((s) => !window || (s.boundsUsd && !s.recovered)).map(windowBasis).join('。'),
     purchaseBasis(r.demand),
-  ].filter(Boolean).join(' · ');
+  ]);
 }
 
 function trafficNote(data) {
@@ -255,24 +250,24 @@ function trafficNote(data) {
 
 function researchGap({ items, status, seller, sif, reason, keyword, asin, periodEnd }) {
   const label = (s) => statusText[s?.toLowerCase()] ?? '待核';
-  return [
+  return line([
     '第 ' + items.join('、') + ' 项',
     seller && sif ? '卖家精灵' + label(seller) + '，SIF ' + label(sif) : status === 'pending' ? '待核' : label(status),
     sanitizeDiagnosticText(keyword ?? asin),
     periodEnd && '来源日期 ' + sanitizeDiagnosticText(periodEnd),
     sanitizeDiagnosticText(reason),
-  ].filter(Boolean).join(' · ');
+  ]);
 }
 
 export function pendingLeads(unfinished) {
   if (!Array.isArray(unfinished)) return [];
-  return unfinished.filter((row) => row.outcome === 'pending_value').map(({ asin, reason, lead }) => [
+  return unfinished.filter((row) => row.outcome === 'pending_value').map(({ asin, reason, lead }) => line([
     sanitizeDiagnosticText(asin),
     sanitizeDiagnosticText(lead?.buyerNeed),
     sanitizeDiagnosticText(lead?.reason || reason),
     ...(lead?.scenarios ?? []).map((s) => (s.kind === 'target' ? '目标价 ' : '竞品价 ') +
       usd(s.saleUsd) + '，广告前毛利率 ' + percent(s.margin) + (s.applicable === false ? '（不适用）' : '')),
-  ].filter(Boolean).join(' · '));
+  ]));
 }
 
 function researchNotes(state, id) {
@@ -312,21 +307,13 @@ function categoryFacts({ category: c, newAvgSales }) {
   if (!c) return { demand: '—', share: '—', results: {} };
   const units = (value) => value.toLocaleString('en-US');
   const demand = c.totalSales == null ? '—' : units(c.totalSales);
-  const period =
-    c.periodStart && c.periodEnd
-      ? c.periodStart + ' 至 ' + c.periodEnd
-      : c.periodEnd
-        ? '截至 ' + c.periodEnd
-        : '统计日期待核';
+  const period = !c.periodEnd ? '统计日期待核'
+    : c.periodStart ? c.periodStart + ' 至 ' + c.periodEnd : '截至 ' + c.periodEnd;
   const basis = `卖家精灵 · 美站小类 ${c.categoryId} · ${period} · 近 ${c.days} 天畅销样本 ${c.sampleProducts} 款` +
     (c.observedAt ? ' · 截止日可能未完，取得于 ' + c.observedAt : '');
   const shareText = (value) => (value == null ? '待核' : percent(value));
-  const average =
-    c.newCount === 0
-      ? '无新品，均值不适用'
-      : newAvgSales == null
-        ? '上榜新品平均月销量暂缺'
-        : '上榜新品平均月销量 ' + units(newAvgSales) + ' 件／款';
+  const average = c.newCount === 0 ? '无新品，均值不适用'
+    : newAvgSales == null ? '上榜新品平均月销量暂缺' : '上榜新品平均月销量 ' + units(newAvgSales) + ' 件／款';
   return {
     demand,
     share: percent(c.sellerConcentration),
@@ -337,10 +324,8 @@ function categoryFacts({ category: c, newAvgSales }) {
       7: `前 ${c.topN} 款商品销量占比 ${shareText(c.competition)}`,
       8: `前 ${c.topN} 个品牌销量占比 ${shareText(c.brandConcentration)}`,
       9: `前 ${c.topN} 个卖家账号销量占比 ${shareText(c.sellerConcentration)}`,
-      10:
-        c.newCount == null
-          ? '新品数量待核'
-          : `近 ${c.newReleaseNum} 个月上架 ${c.newCount} 款，占样本的 ${percent(c.newCountRatio)}`,
+      10: c.newCount == null ? '新品数量待核'
+        : `近 ${c.newReleaseNum} 个月上架 ${c.newCount} 款，占样本的 ${percent(c.newCountRatio)}`,
       11: `新品销量占比 ${shareText(c.newSalesRatio)}。${average}`,
     },
   };
@@ -354,7 +339,6 @@ function publicLink(source) {
 }
 
 function scoring(state, category) {
-  const evidence = [];
   const records = new Map(evidenceRecords(state).map((r) => [r.id, r]));
   const indexed = new Map();
   const scores = state.score.items.map(({ id, name, weight, covered, points, status }) => {
@@ -366,13 +350,12 @@ function scoring(state, category) {
         return prior.n;
       }
       const record = records.get(ref.id);
-      const n = evidence.length + 1;
-      const source = [record?.tool, ref.id, ref.path, ref.fields?.join('、'), ref.keyword, ref.month,
-        ref.kind, ref.locator, ref.asin].filter(Boolean).join(' · ');
+      const n = indexed.size + 1;
+      const source = line([record?.tool, ref.id, ref.path, ref.fields?.join('、'), ref.keyword, ref.month,
+        ref.kind, ref.locator, ref.asin]);
       const url = publicLink(ref);
       const entry = { n, source: source || name, date: record?.day ?? ref.day ?? state.asOf,
         sha: record?.hash, cited: [id], url, excerpt: url && sanitizeDiagnosticText(ref.text) };
-      evidence.push(entry);
       indexed.set(key, entry);
       return n;
     });
@@ -384,7 +367,6 @@ function scoring(state, category) {
       : (state.judgements?.[id]?.reason ?? (id <= 2 ? '按同一售价情景下的两项较低合计计分。' : null));
     return {
       id,
-      index: id,
       weight,
       label: name,
       missing,
@@ -399,24 +381,16 @@ function scoring(state, category) {
       refs,
     };
   });
-  const full = scores.reduce((t, s) => t + s.weight, 0);
-  const pending = scores.filter((s) => s.missing > 0).map((s) => ({ index: s.index, label: s.label, w: s.missing }));
+  const sums = (rows, key) => rows.reduce((sum, row) => sum + row[key], 0);
+  const pending = scores.filter((s) => s.missing > 0).map((s) => ({ index: s.id, label: s.label, w: s.missing }));
   const groups = Object.entries(Object.groupBy(scores, (row) => row.groupId)).map(([id, rows]) => {
-    const weight = rows.reduce((total, row) => total + row.weight, 0);
-    const missing = rows.reduce((total, row) => total + row.missing, 0);
     const earned = rows.filter((row) => row.range).map((row) => row.range[0]);
-    const score =
-      id === 'profit'
-        ? range(
-            state.score.scenarios.map((s) => s.first + s.second),
-            number
-          )
-        : earned.length
-          ? number(earned.reduce((sum, value) => sum + value, 0))
-          : '待核';
-    return { id, weight, missing, score };
+    const score = id === 'profit'
+      ? range(state.score.scenarios.map((s) => s.first + s.second), number)
+      : earned.length ? number(earned.reduce((sum, value) => sum + value, 0)) : '待核';
+    return { id, weight: sums(rows, 'weight'), missing: sums(rows, 'missing'), score };
   });
-  return { scores, groups, evidence, full, pending };
+  return { scores, groups, evidence: [...indexed.values()], full: sums(scores, 'weight'), pending };
 }
 
 function publicChecks({ risk, checks }) {
@@ -426,7 +400,7 @@ function publicChecks({ risk, checks }) {
   const source = flagged && r.kind && r.sources.find((s) => s.kind === r.kind && s.locator && publicLink(s));
   const links = [...r.sources, ...checks.access.sources]
     .filter(publicLink)
-    .map((s) => ({ url: publicLink(s), label: [s.kind, s.day, sanitizeDiagnosticText(s.locator)].filter(Boolean).join(' · ') || '查看原文' }));
+    .map((s) => ({ url: publicLink(s), label: line([s.kind, s.day, sanitizeDiagnosticText(s.locator)]) || '查看原文' }));
   return {
     status: flagged ? '疑似侵权' : '初查未见明确冲突',
     flagged,
@@ -458,17 +432,12 @@ export function project(state, batch, n) {
   const category = categoryFacts(score);
   const { scores, groups, evidence, full, pending } = scoring(state, category);
   const { scenes, costRows } = money(state);
-  const span = (key, fmt) =>
-    range(
-      scenarios.map((s) => s[key]),
-      fmt
-    );
-  const cap = span('maxGoodsCnyPerSet', cny);
+  const span = (key, fmt) => range(scenarios.map((s) => s[key]), fmt);
   const passing = scenes
     .filter((s, i) => s.usable && state.scenarios[i].meetsFloor)
     .map((s) => s.label + ' ' + usd(s.sale))
     .join('、');
-  const why = [
+  const why = line([
     prices.temporary && '全新品临时价',
     scenes.length === 1 && (scenes[0].kind === 'target' ? '缺达标竞品价' : '缺达标目标价'),
     supply.crossing && '毛利跨线，仅' + passing + ' 达到 ' + floor,
@@ -476,14 +445,10 @@ export function project(state, batch, n) {
     prices.options.some((o, i) => o.single && scenes[i].usable) && '竞品达线价仅有一款支持',
     supply.onlyEstimatePasses && '仅估算方案达线，复购成本待核',
     ...scenes.filter((s, i) => s.usable && state.scenarios[i].fees.couponUsd === null).map((s) => s.label + '券费未知，暂未扣除'),
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  ]);
   const summary = {
     uid: sha256Hex(canonicalJson([batch.id, state.id, spec])),
-    batch: batch.id,
     n,
-    href: batch.href,
     asOf: batch.asOf,
     revision: score.version,
     stage: batch.stage,
@@ -491,15 +456,13 @@ export function project(state, batch, n) {
     asin,
     title: spec.description,
     long: state.target.title,
-    variant: spec.description,
     terms,
     en: terms[0],
     review: '已独立核验 · 规格 v' + state.version,
     grade: checkout.grade,
     checkoutMoney: checkout.money,
-    estimated: Boolean(checkout.estimateLabel),
     estimateLabel: checkout.estimateLabel,
-    tags: [rights.flagged && '权利红标', checkout.grade === 'yellow' && checkout.label].filter(Boolean).join(' · '),
+    tags: line([rights.flagged && '权利红标', checkout.grade === 'yellow' && checkout.label]),
     img: target.src,
     photoCaption: target.label,
     factory,
@@ -519,7 +482,7 @@ export function project(state, batch, n) {
     full,
     pending,
     bid: usd(score.bid?.price),
-    cap,
+    cap: span('maxGoodsCnyPerSet', cny),
     gap: range(
       scenarios.map((s) => s.maxGoodsCnyPerSet - q.goodsCnyPerSet),
       cny
@@ -563,9 +526,6 @@ export function project(state, batch, n) {
     parentRanges: parentRanges(prices.observed),
     priceNote: prices.historySummary && '本次标价、含低价的历史中位数和近 30 天价格仅供对照。竞品测算价取达线款中位数。购买档位与月估销均不代表精确订单。',
     demandBasis: category.basis,
-    competition: scores
-      .filter((s) => s.groupId === 'market_entry' || s.id === 10 || s.id === 11)
-      .map((s) => [s.label, s.result, s.id]),
     prices: [
       !prices.historySummary && prices.note,
       prices.target && priceEvidence(prices.target, true),
@@ -592,117 +552,76 @@ export function project(state, batch, n) {
 }
 
 const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-export function original(batch, items) {
-  return (
-    '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>选品报告</title><main><h1>' +
-    batch.stage +
-    ' · ' +
-    batch.asOf +
-    '</h1><p>' +
-    batch.countText +
-    '</p>' +
-    items
-      .map(
-        ({ summary: c, details: d, photos }) =>
-          '<article id="candidate-' +
-          c.n +
-          '"><h2>' +
-          escape(c.title) +
-          ' · ' +
-          escape(c.asin) +
-          '</h2>' +
-          [
-            c.review,
-            c.tags,
-            c.scored + ' 分 · ' + c.missing + ' 分待核',
-            d.buyerNeed && '买家需求 · ' + d.buyerNeed,
-            d.core && '核心配置 · ' + d.core,
-            d.lead,
-            d.conclusion && '可能推翻判断的证据 · ' + d.conclusion,
-            c.why,
-            ...d.scenes.map((s) => s.headline),
-            ...new Set(d.scenes.flatMap((s) => s.notes)),
-            ...d.priceSummary,
-            d.priceNote,
-            d.parentRanges.length && '同父体标价区间 · ' + d.parentRanges.join('，'),
-            ...d.prices,
-            d.demandBasis,
-            ...d.newcomers.map((m) =>
-              [
-                m.asin,
-                m.availableDate,
-                m.days != null && '上架 ' + m.days + ' 天',
-                '近 30 天销量 ' + m.sales + ' 件',
-                'SIF 自然流量占比 ' + percent(m.natural_share),
-              ]
-                .filter(Boolean)
-                .join(' · ')
-            ),
-            d.scenes.length > 1 && '测算列序 · ' + d.scenes.map((s) => s.label).join(' / '),
-            ...d.costRows.map((row) => row.label + ' ' + row.values.join(' / ')),
-            d.checkout.sku,
-            d.checkout.coreEvidence && '实物依据 · ' + d.checkout.coreEvidence,
-            d.checkout.basis,
-            d.checkout.quantities,
-            d.checkout.money,
-            d.checkout.settlement,
-            d.checkout.completion,
-            d.checkout.alternative,
-            d.checkout.sources,
-            d.checkout.difference,
-            d.checkout.adverse && '不利情形 · ' + d.checkout.adverse,
-            d.rights.status,
-            d.rights.summary,
-            d.rights.trademark,
-            ...d.rights.flags.map((f) => [f.identifier, f.risk, f.checked_on, f.locator, f.url].filter(Boolean).join(' · ')),
-            ...d.researchGaps,
-            ...d.samples,
-            ...d.reviewNotes,
-          ]
-            .filter(Boolean)
-            .map((text) => '<p>' + escape(text) + '</p>')
-            .join('') +
-          '<ol>' +
-          d.scores
-            .map(
-              (s) =>
-                '<li>' +
-                escape(
-                  [
-                    s.label,
-                    s.range ? number(s.range[0]) + ' 分' : '待核',
-                    s.missing && s.range ? s.missing + ' 分待核' : '',
-                    s.result !== s.headline && s.result,
-                    s.reasoning !== d.demandBasis && s.reasoning,
-                    s.observed, s.crossCheck,
-                    s.refs.length && '证据 ' + s.refs.join('、'),
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')
-                ) +
-                '</li>'
-            )
-            .join('') +
-          '</ol>' +
-          d.evidence.map((e) => '<p>' + escape(['证据 ' + e.n, e.source, e.date, e.excerpt, e.url]
-            .filter(Boolean).join(' · ')) + '</p>').join('') +
-          d.figures
-            .map(
-              (f, i) =>
-                '<figure><img width="360" src="data:' +
-                photos[i].mime +
-                ';base64,' +
-                photos[i].bytes.toString('base64') +
-                '"><figcaption>' +
-                escape(f.label) +
-                '</figcaption></figure>'
-            )
-            .join('') +
-          '</article>'
-      )
-      .join('') +
-    (batch.leads?.length ? '<h2>待核线索 · 不计入交付</h2>' +
-      batch.leads.map((line) => '<p>' + escape(line) + '</p>').join('') : '') +
-    '</main></html>'
+const paragraphs = (lines) => lines.filter(Boolean).map((text) => '<p>' + escape(text) + '</p>').join('');
+
+function originalCard({ summary: c, details: d, photos }) {
+  const { checkout, rights } = d;
+  const description = paragraphs([
+    c.review,
+    c.tags,
+    c.scored + ' 分 · ' + c.missing + ' 分待核',
+    d.buyerNeed && '买家需求 · ' + d.buyerNeed,
+    d.core && '核心配置 · ' + d.core,
+    d.lead,
+    d.conclusion && '可能推翻判断的证据 · ' + d.conclusion,
+    c.why,
+    ...d.scenes.map((s) => s.headline),
+    ...new Set(d.scenes.flatMap((s) => s.notes)),
+    ...d.priceSummary,
+    d.priceNote,
+    d.parentRanges.length && '同父体标价区间 · ' + d.parentRanges.join('，'),
+    ...d.prices,
+    d.demandBasis,
+    ...d.newcomers.map((m) => line([
+      m.asin, m.availableDate,
+      m.days != null && '上架 ' + m.days + ' 天',
+      '近 30 天销量 ' + m.sales + ' 件',
+      'SIF 自然流量占比 ' + percent(m.natural_share),
+    ])),
+    d.scenes.length > 1 && '测算列序 · ' + d.scenes.map((s) => s.label).join(' / '),
+    ...d.costRows.map((row) => row.label + ' ' + row.values.join(' / ')),
+    checkout.sku,
+    checkout.coreEvidence && '实物依据 · ' + checkout.coreEvidence,
+    checkout.basis,
+    checkout.quantities,
+    checkout.money,
+    checkout.settlement,
+    checkout.completion,
+    checkout.alternative,
+    checkout.sources,
+    checkout.difference,
+    checkout.adverse && '不利情形 · ' + checkout.adverse,
+    rights.status,
+    rights.summary,
+    rights.trademark,
+    ...rights.flags.map((f) => line([f.identifier, f.risk, f.checked_on, f.locator, f.url])),
+    ...d.researchGaps,
+    ...d.samples,
+    ...d.reviewNotes,
+  ]);
+  const scores = d.scores.map((s) => {
+    const text = line([
+      s.label,
+      s.range ? number(s.range[0]) + ' 分' : '待核',
+      s.missing && s.range ? s.missing + ' 分待核' : '',
+      s.result !== s.headline && s.result,
+      s.reasoning !== d.demandBasis && s.reasoning,
+      s.observed, s.crossCheck,
+      s.refs.length && '证据 ' + s.refs.join('、'),
+    ]);
+    return '<li>' + escape(text) + '</li>';
+  });
+  const sources = paragraphs(d.evidence.map((e) => line(['证据 ' + e.n, e.source, e.date, e.excerpt, e.url])));
+  const figures = photos.map(({ mime, bytes, label }) =>
+    `<figure><img width="360" src="data:${mime};base64,${bytes.toString('base64')}"><figcaption>${escape(label)}</figcaption></figure>`
   );
+  return `<article id="candidate-${c.n}"><h2>${escape(c.title)} · ${escape(c.asin)}</h2>` +
+    description + '<ol>' + scores.join('') + '</ol>' + sources + figures.join('') + '</article>';
+}
+
+export function original(batch, items) {
+  const leads = batch.leads?.length ? '<h2>待核线索 · 不计入交付</h2>' + paragraphs(batch.leads) : '';
+  return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>选品报告</title><main>' +
+    `<h1>${escape(batch.stage)} · ${escape(batch.asOf)}</h1><p>${escape(batch.countText)}</p>` +
+    items.map(originalCard).join('') + leads + '</main></html>';
 }

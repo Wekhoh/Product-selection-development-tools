@@ -7,6 +7,7 @@ import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, mcpTextBlockJson, p
 import { calendarDaysBetweenIso } from '../src/utils/dates.mjs';
 import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
 import { hasSpApiResult } from '../src/adapters/sp-api.mjs';
+import { refreshIds } from './domestic-us.mjs';
 
 export const digest = (value) => sha256Hex(canonicalJson(value));
 
@@ -126,17 +127,22 @@ function unmeteredOriginal(raw) {
   return !bill.uncertain && !bill.invalid_ss_mcp && !bill.invalid_sif && !bill.ss_mcp && !bill.sif;
 }
 
+const receiptFields = `rowid id,tool_name,provider,marketplace,observation_cutoff_date day,finished_at observedAt,
+  status,payload_sha256 hash,reconciliation_note,billing_status,ss_mcp_units,sif_units,
+  unknown_reserved_ss_mcp_units,unknown_reserved_sif_units`;
+
 // Read originals only. An old run, a model decision or an exported card cannot be a source.
 export function receipt(db, id, tool, provider = 'sellersprite') {
   if (!Number.isSafeInteger(id) || id < 1) throw Error('原件编号无效');
-  const row = db
-    .prepare(`SELECT tool_name,provider,marketplace,observation_cutoff_date day,finished_at observedAt,
-    status,payload_sha256 hash,response_payload_json,normalized_params_json,reconciliation_note,
-    billing_status,ss_mcp_units,sif_units,unknown_reserved_ss_mcp_units,unknown_reserved_sif_units
-    FROM api_request_ledger WHERE rowid=?`)
-    .get(id);
+  const row = db.prepare(`SELECT ${receiptFields},response_payload_json,normalized_params_json
+    FROM api_request_ledger WHERE rowid=?`).get(id);
   if (!row || row.tool_name !== tool || row.provider !== provider || row.marketplace !== 'US')
     throw Error('原件来源、站点或工具不符 ' + id);
+  return original(db, row);
+}
+
+function original(db, row) {
+  const { id, tool_name: tool, provider } = row;
   if (row.status !== 'completed') throw Error('请求未成功 ' + id);
   if (row.reconciliation_note?.startsWith(diagnosticPrefix)) throw Error('独立诊断不得用作选品原件');
   let content = row.response_payload_json;
@@ -180,26 +186,49 @@ export function spReadStatus(db, id) {
   return readStatus(db, id, 'sp_api');
 }
 
+const readQuery = `SELECT ${receiptFields},attempt_id,repeat_submission_allowed,response_payload_json IS NULL missing,
+  tool_name='sp_api_read_only' AND marketplace='US' AND account_scope='selection' AND mode='fresh_observation' eligible,
+  CASE WHEN provider='sp_api' THEN response_payload_json END response_payload_json,
+  CASE WHEN provider='sp_api' AND json_valid(normalized_params_json) THEN normalized_params_json END normalized_params_json
+  FROM api_request_ledger WHERE `;
+
 export function readStatus(db, id, provider) {
-  const row = db.prepare(`SELECT status,billing_status,repeat_submission_allowed,reconciliation_note,
-    payload_sha256 hash,response_payload_json IS NULL missing,
-    CASE WHEN provider='sp_api' THEN response_payload_json END raw,ss_mcp_units,sif_units,
-    unknown_reserved_ss_mcp_units,unknown_reserved_sif_units
-    FROM api_request_ledger WHERE rowid=? AND provider=? AND (provider!='sp_api' OR
-      (tool_name='sp_api_read_only' AND marketplace='US' AND account_scope='selection' AND mode='fresh_observation'))`)
-    .get(id, provider);
+  if (provider === 'sp_api' && (!Number.isSafeInteger(id) || id < 1)) return 'held';
+  return statusOf(db, db.prepare(readQuery + 'provider=? AND rowid=?').get(provider, id));
+}
+
+// One batch observation supplies both the live stop state and the exact
+// facts that can invalidate a case question. Never retain a response body.
+export function readResults(db, ids, byAttempt = false) {
+  const results = new Map();
+  if (!ids.length) return results;
+  const key = byAttempt ? 'attempt_id' : 'rowid';
+  for (const row of db.prepare(readQuery + key + ' IN (SELECT value FROM json_each(?))').iterate(JSON.stringify(ids))) {
+    const { id, provider, status, hash, billing_status: billing, normalized_params_json: params } = row;
+    const units = provider === 'sellersprite' ? row.ss_mcp_units : provider === 'sif' ? row.sif_units : 0;
+    results.set(byAttempt ? row.attempt_id : id, {
+      id, provider, status: statusOf(db, row), units, received: !!hash || !row.missing,
+      identity: { id, status, hash, billing },
+      params: params && JSON.parse(params),
+    });
+  }
+  return results;
+}
+
+function statusOf(db, row) {
+  if (row?.provider === 'sp_api' && !row.eligible) return 'held';
   if (['reserved', 'in_flight'].includes(row?.status)) return 'requested';
   if (row?.billing_status !== 'known' || !['completed', 'failed'].includes(row.status)) return 'held';
   if (row.status === 'failed' && row.repeat_submission_allowed && row.missing && !row.hash && settledFreeRead(row) &&
       row.reconciliation_note === 'Stopped locally before dispatch.') return 'not_sent';
-  if (provider !== 'sp_api') return row.status;
+  if (row.provider !== 'sp_api') return row.status;
   if (!settledFreeRead(row)) return 'held';
   try {
-    receipt(db, id, 'sp_api_read_only', 'sp_api');
+    original(db, row);
     return 'completed';
   } catch {
     try {
-      const raw = JSON.parse(row.raw);
+      const raw = JSON.parse(row.response_payload_json);
       if (digest(raw) === row.hash && isPayloadUpstreamFailure(raw) && unmeteredOriginal(raw)) return 'failed';
     } catch { /* unverified original */ }
     return 'held';
@@ -232,48 +261,51 @@ export function optionalReceipt(db, id, tool, provider = 'sellersprite') {
   }
 }
 
+// Request and retain the same child, its sale unit and the basis for the
+// within-parent draw, even if the caller asked for a smaller projection.
+export const pricingFields = Object.freeze([
+  'asin', 'parent', 'title', 'sku', 'price', 'availableDate', 'fulfillment',
+  'monthlySales', 'monthlySalesScope', 'bestSellingVariant', 'variations', 'reviewCount', 'amzUnit', 'amzUnitDate',
+]);
+// Preserve the signed ancillary-record projection. Variant counts are part
+// of the full listing pages, not the unrelated supporting records.
+export const observedFields = Object.freeze([
+  ...pricingFields.filter(key => key !== 'variations'),
+  'pkgDimensions', 'pkgWeight', 'itemDimensions', 'dimensions', 'weight',
+]);
+const savedFields = [...observedFields, 'variations', 'rating', 'nodeIdPath', 'imageUrl', 'sellerId',
+  'marketplace', 'currency', 'clearance'];
+
 function listing(row, id) {
   if ((row.currency && row.currency !== 'USD') || (row.marketplace && row.marketplace !== 'US'))
     throw Error('商品币种或站点不符 ' + id);
-  const keys = [
-    'asin',
-    'parent',
-    'title',
-    'availableDate',
-    'fulfillment',
-    'monthlySales',
-    'monthlySalesScope',
-    'amzUnit',
-    'amzUnitDate',
-    'rating',
-    'reviewCount',
-    'price',
-    'pkgDimensions',
-    'pkgWeight',
-    'nodeIdPath',
-    'imageUrl',
-    'bestSellingVariant',
-    'variations',
-    'sku',
-    'sellerId',
-    'marketplace',
-    'currency',
-    'itemDimensions',
-    'dimensions',
-    'weight',
-    'clearance',
-  ];
-  return Object.fromEntries(keys.filter((key) => row[key] != null).map((key) => [key, row[key]]));
+  return Object.fromEntries(savedFields.filter(key => row[key] != null).map(key => [key, row[key]]));
 }
 
-export function discoveryTarget(db, id, asin) {
+export function discoveryTarget(db, id, asin, refreshDay) {
   const { ref, body, params, observedAt } = receipt(db, id, 'asin_list');
-  const found = body.items?.filter((row) => row.asin === asin);
+  const targets = refreshIds(params);
+  if (refreshDay && (ref.day !== refreshDay || !targets || body.dataMode !== 'NEAR_30_DAYS' ||
+      (body.page?.cursor != null && Number(body.page.cursor) !== 0)))
+    throw Error('当天认款的原件与目标不符');
+  const found = Array.isArray(body.items) && body.items.filter(row => row?.asin === asin);
   if (found?.length !== 1 || body.page?.truncated || (body.marketplace && body.marketplace !== 'US'))
     throw Error('来源未唯一命中该子体');
   const index = body.items.indexOf(found[0]);
-  const rows = body.items.map((row) => listing(row, id));
-  return { ref, observedAt, dataMode: body.dataMode, keyword: params.keyword, row: rows[index], rows, path: 'items[' + index + ']' };
+  if (targets && (!targets.includes(asin) || (found[0].resultStatus && found[0].resultStatus !== 'success')))
+    throw Error('未取得所请求子体的有效记录');
+  // A batched refresh shares a transport, not its other children's evidence.
+  const rows = (targets ? found : body.items).map((row) => listing(row, id));
+  return { ref, observedAt, dataMode: body.dataMode, keyword: params.keyword, row: rows[targets ? 0 : index], rows,
+    path: 'items[' + index + ']' };
+}
+
+export function refreshIssue(db, id, asin, day) {
+  try {
+    if (!discoveryTarget(db, id, asin, day).row.title) return '当天原件缺少目标商品名称';
+  } catch (error) {
+    return error.message;
+  }
 }
 
 // Discovery pages preserve comparable products and counterevidence, but only

@@ -2,16 +2,20 @@ import { extname } from 'node:path';
 import { statSync } from 'node:fs';
 import { nonemptyStr as text } from '../src/utils/objects.mjs';
 import { sanitizeWorkflowEvidence, sanitizeDiagnosticText } from '../src/contracts.mjs';
-import { digest, evidencePages, receipt, optionalReceipt } from './receipts.mjs';
-import { evidenceFile, original, profitable, quote, applicableOffer, factoryKey } from './sourcing.mjs';
+import { digest, evidencePages, observedFields, receipt, optionalReceipt } from './receipts.mjs';
+import { evidenceFile, original, profitable, quoteEvidence, applicableOffer, factoryKey } from './sourcing.mjs';
 import { collectCatalogItemNodes } from '../src/adapters/sp-api.mjs';
 import { pricesChanged } from './prices.mjs';
+import { feeRefs } from './fees/evidence.mjs';
 import { termRows, termLeads } from './domestic-us.mjs';
 
 const check = (ok, message) => {
   if (!ok) throw Error(message);
 };
 export const context = () => process.env.CODEX_THREAD_ID || null;
+
+// Explicit projections keep blind fields separate from the signed claims.
+const fields = (row, keys) => Object.fromEntries(keys.map(key => [key, row[key]]));
 
 // Keep one stable image order for the dossier, a single requested image and
 // the status stamp. Do not expose filenames or decode adjacent images.
@@ -41,15 +45,22 @@ function factoryLabels(offers) {
 }
 
 export function documentNotes(offer) {
-  return (offer.unverifiedDocuments ?? []).map(({ name, value }) =>
-    '供货页自述「' + sanitizeDiagnosticText(name) + '」为「' + sanitizeDiagnosticText(value) + '」。本次未取得证明，实际持有情况未知。');
+  return (offer.unverifiedDocuments ?? []).map(({ name, value }) => {
+    const seen = offer.selection?.documents?.find(d => d.name === name);
+    const claim = '供货页自述「' + sanitizeDiagnosticText(name) + '」为「' + sanitizeDiagnosticText(value) + '」。';
+    return claim + (seen ? '实取「' + sanitizeDiagnosticText(seen.obtained) + '」。适用判断「' +
+      sanitizeDiagnosticText(seen.applies) + '」。' : '本次未取得证明，实际持有情况未知。');
+  });
 }
 
 function supplierMaterial(state, root, photos) {
   const { target, results, details } = state.material ?? {};
   check(target?.asin === state.asin && results?.length && details?.length, '缺目标原图、采购结果页或同页备选');
   const cache = new Map();
-  for (const ref of sourceFiles(state).images) {
+  // A result can also be the saved page or an alternative. Check each path
+  // and digest pair, even when a different file has the same visible pixels.
+  const sources = new Map(sourceFiles(state).images.map(ref => [JSON.stringify([ref.file, ref.sha256]), ref]));
+  for (const ref of sources.values()) {
     const bytes = original(root, ref, true, cache);
     const key = ref.sha256;
     if (!photos.has(key)) photos.set(key, { n: photos.size + 1, bytes, type: extname(ref.file) });
@@ -60,35 +71,31 @@ function supplierMaterial(state, root, photos) {
   const variants = details.map((ref) => ({ offer: ref.offer, image: image(ref) }));
   const listings = (state.offerPages ?? []).map(({ ref, rows }) => ({
     image: ref && image(ref),
-    rows: rows.map(({ offer, position, loaded, title, unit, price, moq, variant, kit }) =>
-      ({ offer, position, loaded, title, unit, price, moq, variant, kit })),
+    rows: rows.map(row => fields(row, ['offer', 'position', 'loaded', 'title', 'unit', 'price', 'moq', 'variant', 'kit'])),
   }));
   const receipts = [];
   const label = factoryLabels(state.supply.offers);
   for (const offer of state.supply.offers) {
     if (!offer.rows) continue;
-    const refreshed = quote({
+    const { result, record } = quoteEvidence({
       root, spec: state.spec, selection: offer.selection, receipt: offer.receipt, window: state.window,
     }, cache);
     const { scenarios, ...prior } = offer;
-    check(digest(prior) === digest(refreshed), '采购原件变化，重新核价');
+    check(record && digest(prior) === digest(result), '采购原件变化，重新核价');
     check(variants.some((row) => row.offer === offer.offer), '缺货源备选图');
     // Use checkout facts only. Human annotations, settlement classifications
     // and match verdicts are held back until the same reviewer records facts.
-    const { factory, observedAt, rows, screen, attributes, paidGoodsCny, firstDiscountCny, firstOrder,
-      otherDiscounts, regularGoodsCny, includesFreight, freightCny } =
-      JSON.parse(original(root, offer.receipt, false, cache));
+    const { factory, rows, screen, attributes } = record;
     receipts.push({
-      factory: label(factory), aliases: refreshed.aliases.map(label), offer: offer.offer,
-      observedAt, paidGoodsCny, firstDiscountCny, firstOrder,
-      attributes: attributes && sanitizeWorkflowEvidence(attributes.map(({ name, value }) =>
-        ({ name, value })), 'supplier attributes'),
-      otherDiscounts, regularGoodsCny, includesFreight, freightCny, checkout: image(screen),
-      rows: rows.map(({ sku, qty, pieces, included, multiple, unit, unitCny, moq, tiers, photo }) => ({
-        sku, qty, pieces, multiple, unit, unitCny, moq,
-        included: included?.map(({ id, pieces }) => ({ id, pieces })),
-        tiers: tiers.map(({ min, max, unitCny }) => ({ min, max, unitCny })),
-        image: image(photo),
+      factory: label(factory), aliases: result.aliases.map(label), checkout: image(screen),
+      ...fields(record, ['offer', 'observedAt', 'paidGoodsCny', 'firstDiscountCny', 'firstOrder',
+        'otherDiscounts', 'regularGoodsCny', 'includesFreight', 'freightCny']),
+      attributes: attributes && sanitizeWorkflowEvidence(attributes.map(a => fields(a, ['name', 'value'])), 'supplier attributes'),
+      rows: rows.map(row => ({
+        ...fields(row, ['sku', 'qty', 'pieces', 'multiple', 'unit', 'unitCny', 'moq']),
+        included: row.included?.map(part => fields(part, ['id', 'pieces'])),
+        tiers: row.tiers.map(tier => fields(tier, ['min', 'max', 'unitCny'])),
+        image: image(row.photo),
       })),
     });
   }
@@ -104,7 +111,7 @@ function dataUrl({ type, bytes }) {
 // Give the reviewer the actual values and units, without seller account
 // identifiers, customer profiles, internal request labels or console links.
 function observations({ ref, body, params, observedAt }) {
-  const pick = (row, keys) => Object.fromEntries(keys.filter((k) => row?.[k] != null).map((k) => [k, row[k]]));
+  const pick = (row, keys) => fields(row, keys.filter(key => row?.[key] != null));
   const { endpoint, parameters } = params;
   if (ref.tool === 'keyword_aba_list') return {
     ref, date: body.date, period: body.dateType,
@@ -196,35 +203,18 @@ function observations({ ref, body, params, observedAt }) {
     ...pick(body, keys),
     rows: (Array.isArray(records) ? records : undefined)?.map((row) =>
       pick(row, [
-        'asin',
+        ...observedFields,
         'childAsin',
         'child_asin',
         'variantAsin',
         'variant_asin',
         'variantSku',
         'variant_sku',
-        'parent',
         'parentAsin',
         'parent_asin',
-        'title',
-        'price',
-        'availableDate',
-        'monthlySalesScope',
-        'monthlySales',
-        'bestSellingVariant',
-        'amzUnit',
-        'amzUnitDate',
         'boughtInPastMonth',
         'snapshotUpdateTime',
-        'reviewCount',
-        'sku',
         'skus',
-        'dimensions',
-        'itemDimensions',
-        'weight',
-        'pkgDimensions',
-        'pkgWeight',
-        'fulfillment',
         'keyword',
         'exactPpc',
         'searchVolume',
@@ -246,11 +236,7 @@ function observations({ ref, body, params, observedAt }) {
 
 function supportingRefs({ facts, refs, prices }) {
   const records = [
-    ...(facts.packageRefs ?? [facts.package?.evidence]),
-    facts.returnEvidence?.source_id,
-    facts.returnEvidence?.missing_leaf_receipt,
-    facts.restriction?.evidence,
-    ...(facts.referral ?? []).map((f) => f.evidence),
+    ...feeRefs(facts),
     prices?.target?.demand?.ref,
     ...(prices?.sif?.ref && prices.sif.ref.status !== 'failed' ? [prices.sif.ref] : []),
     ...(refs ?? []).filter((ref) => ref.status !== 'failed'),
@@ -332,15 +318,18 @@ export function packet(state, ledger, root, photos = new Map()) {
   };
 }
 
+// These claims expire together whenever the research conclusion is reopened.
+export const researchClaims = Object.freeze([
+  'risk', 'checks', 'score', 'judgements', 'evidenceRefs', 'entryReason', 'counterEvidence',
+  'bids', 'feedback', 'demand', 'researchGaps', 'trafficEvidence', 'keywords', 'mainKeyword', 'brandKeywords',
+]);
+const signedFields = [
+  'id', 'version', 'spec', 'target', 'prices', 'comparison', 'priceGaps',
+  'supply', 'scenarios', 'facts', 'bounds', 'exhaustion', 'thirdLead', 'offerPages', 'window',
+  ...researchClaims, 'scopeConfirmed',
+];
 function conclusion(state) {
-  const { id, version, spec, target, prices, comparison, priceGaps, supply, scenarios, facts, risk,
-    checks, score, judgements, evidenceRefs, entryReason, counterEvidence, scopeConfirmed, bounds,
-    bids, feedback, demand, exhaustion, thirdLead, offerPages, window, researchGaps, trafficEvidence,
-    keywords, mainKeyword, brandKeywords } = state;
-  return digest({ id, version, spec, target, prices, comparison, priceGaps, supply, scenarios, facts, risk,
-    checks, score, judgements, evidenceRefs, entryReason, counterEvidence, scopeConfirmed, bounds,
-    bids, feedback, demand, exhaustion, thirdLead, offerPages, window, researchGaps, trafficEvidence,
-    keywords, mainKeyword, brandKeywords });
+  return digest(fields(state, signedFields));
 }
 
 function independent(state, reviewer) {
@@ -380,10 +369,10 @@ export function reviewRead(state, ledger, root, { image, originals = false, inde
     entryReason, counterEvidence, supply, review } = state;
   const label = factoryLabels(supply.offers);
   const identity = (q) => ({ factory: label(q.factory), aliases: q.aliases?.map(label) });
-  const basket = ({ offer, factory, sets, selection, basis, regularGoodsCny, estimatedGoodsCny, goodsCnyPerSet,
-    freightCny, extraCnyPerSet }) => ({
-    offer, factory: label(factory), sets, selection: { ...selection, ...identity(selection) },
-    basis, regularGoodsCny, estimatedGoodsCny, goodsCnyPerSet, freightCny, extraCnyPerSet,
+  const basket = q => ({
+    ...fields(q, ['offer', 'sets', 'basis', 'regularGoodsCny', 'estimatedGoodsCny', 'goodsCnyPerSet',
+      'freightCny', 'extraCnyPerSet']),
+    factory: label(q.factory), selection: { ...q.selection, ...identity(q.selection) },
   });
   const { exhaustion } = supply;
   return {
@@ -397,10 +386,9 @@ export function reviewRead(state, ledger, root, { image, originals = false, inde
       })) },
       alternatives: supply.offers.map((q) => ({
         ...identity(q),
-        offer: q.selection?.offer, status: q.status, issue: q.issue, applicable: applicableOffer(q),
-        grade: q.selection?.grade, reason: q.selection?.reason, coreEvidence: q.selection?.coreEvidence,
-        difference: q.selection?.difference, adverse: q.selection?.adverse, conflicts: q.selection?.priceConflicts,
-        selfAssembly: q.selfAssembly, sets: q.sets, goodsCnyPerSet: q.goodsCnyPerSet, freightCny: q.freightCny,
+        ...fields(q, ['status', 'issue', 'selfAssembly', 'sets', 'goodsCnyPerSet', 'freightCny']),
+        ...fields(q.selection ?? {}, ['offer', 'grade', 'reason', 'coreEvidence', 'difference', 'adverse']),
+        applicable: applicableOffer(q), conflicts: q.selection?.priceConflicts,
         scenarios: q.scenarios?.map(({ saleUsd, margin, applicable }) => ({ saleUsd, margin, applicable: applicable !== false })),
       })),
     },

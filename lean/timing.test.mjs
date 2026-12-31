@@ -21,6 +21,7 @@ test('early termination stops elapsed time while the 120-minute observation stil
     assert.equal(stats.windows.pause.unionMs, 6 * minute);
     assert.equal(stats.validAt120, minutes < 120 ? null : 0);
     assert.equal(stats.validAt120, display.timing.validAt120);
+    assert.deepEqual(stats.checkpoints[60], { reviewed: 0, visible: 0, registered: 0, frozenAt: batch.aborted.at });
     assert.equal(display.formalDeliveries, 0);
   }
 });
@@ -30,7 +31,7 @@ test('并行操作按并集计，页面核验、占用、等待和返工分开�
     { op: 'identify', at: 1 }, { op: 'take', at: 6 }, { op: 'release', at: 25 },
     { op: 'answer', at: 26, step: 'blind' }, { op: 'answer', at: 30, step: 'disputed' },
     { op: 'answer', at: 33, correct: 'pricing', step: 'pricing' },
-    { op: 'wait', at: 35 }, { op: 'resume', at: 50 }, { op: 'answer', at: 72, step: 'blind' },
+    { op: 'take', at: 34 }, { op: 'wait', at: 35 }, { op: 'resume', at: 50 }, { op: 'answer', at: 72, step: 'blind' },
     { op: 'answer', at: 82, step: 'preview' }, { op: 'take', asin: 'other', at: 85 },
   ].map((e) => ({ asin: 'first', ...e }));
   const spans = [
@@ -40,10 +41,20 @@ test('并行操作按并集计，页面核验、占用、等待和返工分开�
   ];
   const r = timingStats({ started: 0, events, spans, firstVisible: 83, final: { checkedAt: 100 } }, 500);
   assert.deepEqual(r.operations.api, { count: 2, unionMs: 8, cumulativeMs: 12 });
-  assert.deepEqual([r.measuredMs, r.overlappingMs, r.coveredWithLeasesMs, r.unattributedMs], [13, 6, 25, 75]);
+  assert.deepEqual([r.measuredMs, r.overlappingMs, r.coveredWithLeasesMs, r.unattributedMs], [13, 6, 26, 74]);
   assert.deepEqual(['lease', 'investigation', 'wait', 'rework', 'review'].map((k) => r.windows[k].unionMs),
-    [19, 49, 15, 2, 14]);
+    [20, 49, 15, 2, 14]);
   assert.deepEqual([r.unknown, r.open, r.firstVisible, r.registeredAt], [1, [{ kind: 'lease', start: 85 }], 83, 100]);
+  const resumed = timingStats({ started: 1, events: [
+    { op: 'compare', at: 2, selected: ['a'], reopened: {} },
+    { op: 'answer', at: 4, asin: 'a', step: 'blind' },
+    { op: 'answer', at: 7, asin: 'a', step: 'pricing', correct: 'pricing', queued: true },
+    { op: 'wait', at: 13, asin: 'b', admitted: ['a'] },
+    { op: 'resume', at: 14, asin: 'b', comparisonOnly: true },
+    { op: 'answer', at: 18, asin: 'a', step: 'blind' },
+    { op: 'compare', at: 19, selected: ['b'], reopened: {} },
+  ] }, 22);
+  assert.deepEqual(['investigation', 'wait', 'rework'].map(k => resumed.windows[k].cumulativeMs), [7, 12, 5]);
 });
 
 test('故障原样返回，计时不更新业务问题、不动定稿', async () => {
@@ -76,7 +87,9 @@ test('actual batch spend, later picks and independent owner answers leave the re
   const prior = { id: 'prior', mode: 'selection', events: [event] };
   const save = (batch) => db.prepare('INSERT INTO rehearsals VALUES (?,?)').run(batch.id, JSON.stringify(batch));
   save(prior);
-  const batch = { id: 'next', mode: 'selection', started: 10, events: [{ ...event, at: 20, selected: [asin] },
+  const batch = { id: 'next', mode: 'selection', started: 10, rules: {}, events: [
+    { ...event, at: 14, shown: [asin, 'b', 'c'], origins: [[], [], []], cohort: [[90, false], [91, true], [-1, true]] },
+    { ...event, at: 20, selected: [asin], cohort: [[98, false]] },
     { op: 'resume', asin, at: 30 }, { correct: 'pricing', at: 40 }], members: { [asin]: { key: 'distinct' } },
     attempts: [{ ref: { id: receipt, hash: 'initial' }, request: { provider, route: 1 } }],
     dispatches: [{ provider, step: 'discovery', attempt }, { provider: 'luna', step: 'lean-offer', attempt: 'decision' }] };
@@ -85,18 +98,21 @@ test('actual batch spend, later picks and independent owner answers leave the re
   assert.partialDeepStrictEqual(costs.sellersprite, { attempts: 1, discovery: 7, reused: 1, known: 7 });
   assert.equal(spending({ ...batch, dispatches: undefined }, ledger, []), null);
   const held = spending({ ...batch, dispatches: [{ provider, attempt: 'unknown' }] }, ledger, []);
-  assert.equal(held.sellersprite.held, 1);
+  assert.partialDeepStrictEqual(held, { sent: null, sellersprite: { held: 1 } });
   const balance = { provider, attempt: 'balance', step: 'balance' };
   const budget = () => spending({ ...batch, dispatches: [balance] }, ledger, []);
   saveReceipt(ledger, day, 'quota_remaining', {}, {}, { attempt_id: balance.attempt,
     status: 'unknown_needs_reconciliation', billing_status: 'unknown_not_exposed' });
-  assert.partialDeepStrictEqual(budget(), { balances: 1, sellersprite: { held: 1 } });
+  assert.partialDeepStrictEqual(budget(), { balances: 1, sent: 1, sellersprite: { held: 1, known: 0 } });
   ledger.exec("UPDATE api_request_ledger SET status='failed',billing_status='known',ss_mcp_units=2 WHERE attempt_id='balance'");
   assert.partialDeepStrictEqual(budget(), { balances: 1, sellersprite: { known: 2, failed: 1 } });
   ledger.exec("UPDATE api_request_ledger SET ss_mcp_units=0 WHERE attempt_id='balance'");
-  assert.partialDeepStrictEqual(budget(), { balances: 1, sellersprite: { attempts: 0, known: 0 } });
+  assert.partialDeepStrictEqual(budget(), { balances: 1, sent: 1, sellersprite: { attempts: 0, known: 0 } });
+  ledger.exec("UPDATE api_request_ledger SET repeat_submission_allowed=1,response_payload_json=NULL,payload_sha256=NULL," +
+    "reconciliation_note='Stopped locally before dispatch.' WHERE attempt_id='balance'");
+  assert.equal(budget().sent, 0);
   const reopened = { ...batch, members: { [asin]: { key: 'distinct', done: 'pending_value' } },
-    events: [batch.events[0], { op: 'answer', step: 'closed', asin, done: 'below_margin', at: 30 },
+    events: [batch.events[1], { op: 'answer', step: 'closed', asin, done: 'below_margin', at: 30 },
       { op: 'reconsider', asin, at: 40 },
       { op: 'answer', step: 'closed', asin, done: 'pending_value', at: 60 }] };
   assert.partialDeepStrictEqual(outcomes(db, reopened, 90), { rework: 1, resumptions: 1, resolved: 0, investigations: [] });
@@ -110,7 +126,9 @@ test('actual batch spend, later picks and independent owner answers leave the re
   const inspect = () => outcomes(db, batch, 90);
   const report = 'confirmed';
   const apply = (source, data) => recordFeedback(db, batch.id, { report, id, revision: 6, source, ...data });
-  assert.equal(inspect().perPursue, null);
+  assert.partialDeepStrictEqual(inspect(), { pursuitUnit: 'card', pursue: null, perPursue: null,
+    feedback: { coverage: 0 }, coverage: { byAge: { newcomer: { shown: 1, selected: 1, registered: 1 },
+      mature: { shown: 1 }, unknown: { shown: 1 } }, byPool: { fresh: { shown: 2 }, reserve: { selected: 1 } } } });
   const note = { choice: '值得深究' };
   assert.throws(() => apply('a', { ...note, revision: 5 }));
   assert.throws(() => apply('a', { ...note, correction: 'wrong price' }));
@@ -119,11 +137,13 @@ test('actual batch spend, later picks and independent owner answers leave the re
   assert.equal(apply('2', note).saved, false);
   assert.throws(() => apply('2', { choice: '暂时保留' }), /冲突/);
   const r = inspect();
+  assert.equal(r.spending.sent, 2);
   assert.deepEqual(r.coverage.previouslyPassed, [{ asin, batch: 'prior', at: 4 }]);
   assert.equal(r.coverage.byRoute[2], undefined);
   assert.deepEqual([r.investigations[0].elapsedMs, r.rework, r.resumptions], [50, 1, 1]);
   assert.deepEqual(r.milestonesMs, { reviewed: [60], visible: [70], registered: 90 });
   assert.deepEqual(r.perPursue, { sellersprite: 7, sif: 0, luna: 3000 });
+  assert.equal(r.feedback.coverage, 1);
   assert.deepEqual(r.perQualified, r.perRegistered);
   assert.equal(outcomes(db, batch, 90, held).perRegistered.sellersprite, null);
   apply('3', { correction: 'supplier claims are not a certificate' });
@@ -131,4 +151,20 @@ test('actual batch spend, later picks and independent owner answers leave the re
   assert.equal(inspect().perQualified, null);
   assert.equal(inspect().feedback.effort, null);
   assert.equal(db.prepare('SELECT state FROM rehearsals WHERE id=?').get(batch.id).state, JSON.stringify(batch));
+});
+
+test('a bound response or charge proves dispatch, a zero-fee settlement alone does not', () => {
+  using ledger = memoryLedger();
+  const sif = { provider: 'sif', attempt: 'paid' }, luna = { provider: 'luna', attempt: 'model' };
+  const count = (...dispatches) => spending({ dispatches, attempts: [], events: [] }, ledger, []);
+  saveReceipt(ledger, '2026-12-24', 'ops_get_asin_sales_list', {}, {}, { provider: 'sif', attempt_id: sif.attempt,
+    status: 'unknown_needs_reconciliation', billing_status: 'unknown_not_exposed', sif_units: 2,
+    response_payload_json: null, payload_sha256: null });
+  ledger.exec(`INSERT INTO openai_request_ledger(attempt_id,logical_request_id,status,http_status)
+    VALUES ('model','query','pending_recovery',429)`);
+  assert.partialDeepStrictEqual(count(sif, sif, luna), { sent: 2, sif: { held: 1, known: 0 }, luna: { held: 1 } });
+  ledger.exec("UPDATE openai_request_ledger SET http_status=NULL,status='failed_known',confirmed_zero_charge=1");
+  assert.partialDeepStrictEqual(count(luna, sif), { sent: null, luna: { failed: 1, known: 0 } });
+  ledger.exec("UPDATE openai_request_ledger SET posted_billed_cents=3,confirmed_zero_charge=0");
+  assert.partialDeepStrictEqual(count(luna), { sent: 1, luna: { known: 30000, failed: 1 } });
 });

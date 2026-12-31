@@ -1,12 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { digest, discoveryTarget, ledgerFile, spReadStatus, readStatus } from './receipts.mjs';
+import { digest, discoveryTarget, ledgerFile, readResults } from './receipts.mjs';
 import { historyOpened, pricesChanged } from './prices.mjs';
-import { attachPages, choose, marketPages, comparisonRows, needsAllNewCheck, resolveComparisons, reprice } from './comparison.mjs';
+import { attachPages, choose, marketPages, comparisonRows, purchaseGaps, resolveComparisons, reprice, unattachedPages } from './comparison.mjs';
 import { investigate, research, assessListing } from './assessment.mjs';
-import { context, audit } from './review.mjs';
-import { catalogDetails, isUnitCatalog, listingAllowed, ownerMeasurement, restrictionFacts } from './fees/evidence.mjs';
+import { context, audit, researchClaims } from './review.mjs';
+import { catalogDetails, feeRefs, isUnitCatalog, listingAllowed, ownerMeasurement, restrictionFacts } from './fees/evidence.mjs';
 import { evidenceDay } from '../src/utils/dates.mjs';
 
 export const localRoot = resolve(import.meta.dirname, '../.local/lean');
@@ -63,7 +63,14 @@ function required(text) {
 
 const specQuestion = '按美站实物逐项填 perSet，分清件数和包装数。有目录计数的混合套装或不同口径用 catalogCounts 说明';
 
-export function begin(db, ledger, { asin, pages = [], version = 1, origin }) {
+function createCase(db, input) {
+  const state = { ...input, author: context(), revision: 1, step: 'spec', missing: [specQuestion], delivered: false };
+  const saved = JSON.stringify(state);
+  db.prepare('INSERT INTO cases VALUES (?,?,?)').run(state.id, state.revision, saved);
+  return JSON.parse(saved);
+}
+
+export function begin(db, ledger, { asin, pages = [], version = 1, origin }, binding) {
   if (!/^[A-Z0-9]{10}$/.test(asin) || !Number.isSafeInteger(version) || version < 1) throw Error('无效子体或规格版本');
   if (!Array.isArray(pages) || pages.length > 2) throw Error('普通首页先用一至两个有出处的产品词');
   const [discovery, ...others] = [origin ?? []].flat().map((id) => discoveryTarget(ledger, id, asin));
@@ -72,52 +79,63 @@ export function begin(db, ledger, { asin, pages = [], version = 1, origin }) {
   const target = discovery?.row ?? originals.flatMap((p) => p.rows).find((row) => row.asin === asin);
   if (!target?.title) throw Error('找不到同期目标子体');
   const id = asin + '-v' + version;
+  const day = discovery?.ref.day ?? originals[0].ref.day;
+  const conversion = binding?.conversion;
   const state = {
-    id,
-    mode: 'replay',
-    author: context(),
-    asin,
-    version,
-    revision: 1,
-    step: 'spec',
+    id, asin, version,
+    mode: binding?.mode ?? 'replay',
+    ...(binding && { batch: binding.batch }),
     origin: discovery?.ref,
     ...(others.length && { otherOrigins: others.map(({ ref }) => ref) }),
-    asOf: discovery?.ref.day ?? originals[0].ref.day,
+    asOf: day,
     pages: originals.map((page) => page.ref),
-    target,
-    missing: [specQuestion],
-    delivered: false,
+    target: conversion?.ref?.day === day ? { ...target, conversion } : target,
   };
-  const prior = get(db, id);
+  // The batch allocates the next unused version in its write transaction.
+  const prior = !binding && get(db, id);
   if (prior) {
     const refs = (s) => digest([s.pages, s.origin, s.otherOrigins ?? []]);
     if (refs(prior) !== refs(state)) throw Error('该版已绑定不同原件');
     return prior;
   }
-  db.prepare('INSERT INTO cases VALUES (?,?,?)').run(id, state.revision, JSON.stringify(state));
-  return state;
+  return createCase(db, state);
 }
 
 export function get(db, id, ledger) {
   const row = db.prepare('SELECT state FROM cases WHERE id=?').get(id);
-  let state = row ? JSON.parse(row.state) : null;
+  return resolveCard(row ? JSON.parse(row.state) : null, ledger);
+}
+
+// One snapshot per decision. A queued dispatch and a post-write projection
+// always start again. Stop checks need the links, not all the case evidence.
+export function caseStates(db, batch, linksOnly = false, focus = null) {
+  const ids = Object.values(batch.members).map(m => m.id).filter(Boolean);
+  if (!ids.length || batch.final) return new Map();
+  const rows = db.prepare(`SELECT id, CASE WHEN ? AND id IS NOT ? THEN json_object('reads', state->'$.reads') ELSE state END raw
+    FROM cases WHERE id IN (SELECT value FROM json_each(?))`).all(+linksOnly, focus, JSON.stringify(ids));
+  return new Map(rows.map(({ id, raw }) => [id, JSON.parse(raw)]));
+}
+
+export function resolveCard(state, ledger, records) {
   if (!ledger || !state || state.frozen || state.superseded) return state;
-  const extra = state.prices && !state.prices.sif && state.reads?.find((r) => r.tool === 'ops_get_asin_sales_list');
-  if ((extra && ['completed', 'failed', 'not_sent'].includes(readStatus(ledger, extra.id, 'sif'))) || pricesChanged(ledger, state))
+  state = { ...state };
+  records ??= readResults(ledger, (state.reads ?? []).map(r => r.id));
+  const extra = state.prices && !state.prices.sif &&
+    records.get(state.reads?.find(r => r.tool === 'ops_get_asin_sales_list')?.id);
+  const unavailable = state.sifUnavailable && state.step === 'pricing' &&
+    state.prices?.status === 'qualified' && state.prices.sifCandidates.length;
+  if (unavailable || (extra?.provider === 'sif' && ['completed', 'failed', 'not_sent'].includes(extra.status)) ||
+      pricesChanged(ledger, state))
     state = updatedPrices(ledger, state);
   if (state.reads?.length) {
-    const settled = ledger.prepare(`SELECT rowid id,status,payload_sha256 hash,billing_status billing,
-      CASE WHEN tool_name='sp_api_read_only' AND json_valid(normalized_params_json) THEN normalized_params_json END params
-      FROM api_request_ledger WHERE rowid=? AND status NOT IN ('reserved','in_flight')`);
-    const rows = [];
-    for (const entry of state.reads) {
-      const row = settled.get(entry.id);
-      if (!row) continue;
-      const { params, ...identity } = row;
-      rows.push(identity);
+    const receipts = state.reads.map(r => records.get(r.id)?.identity);
+    Object.defineProperty(state, 'receipts', { value: receipts });
+    const rows = receipts.filter(r => r && !['reserved', 'in_flight'].includes(r.status));
+    for (const [index, entry] of state.reads.entries()) {
+      const { params, status } = records.get(entry.id) ?? {};
       // An exact reuse adds no new read. Recover its role from the same ledger row.
-      if (params && !entry.catalog && !entry.restrictions && isUnitCatalog(JSON.parse(params), state.asin))
-        entry.catalog = true;
+      if (params && status !== 'requested' && !entry.catalog && !entry.restrictions && isUnitCatalog(params, state.asin))
+        state.reads = state.reads.with(index, { ...entry, catalog: true });
     }
     if (rows.length) Object.defineProperty(state, 'settled', { value: digest(rows) });
     const access = state.reads.findLast((e) => e.restrictions && rows.some((r) => r.id === e.id));
@@ -128,7 +146,7 @@ export function get(db, id, ledger) {
         state.access = restrictionFacts(ledger, state.asin, access.id, state.asOf, state) ?? { status: 'no_result' };
         state.terms = { ...state.terms, restrictions: access.id };
       } catch {
-        const status = spReadStatus(ledger, access.id);
+        const status = records.get(access.id)?.status;
         state.access = { status: status === 'completed' ? 'held' : status, receipt: access.id };
       }
     }
@@ -152,16 +170,35 @@ export function accessReady(card) {
   return access ? listingAllowed(access) : card.mode !== 'selection';
 }
 
+// A lead permits parallel cost work, never supplier credit. Seeing a result
+// or inspecting a title alone gives no evidence of the particular SKU.
+export function supplyLead(card) {
+  const quotes = card.quoteInputs ?? [];
+  return card.thirdLead?.offer || quotes.some(({ receipt, selection }) =>
+    receipt?.sha256 && selection.grade !== 'red' && selection.coreEvidence?.sameUnit !== false) ||
+    card.offerPages?.some(page => page.rows.some(row =>
+      row.inspected && row.variant?.trim?.() && row.unit?.trim?.() &&
+      !quotes.some(q => q.selection.offer === row.offer)));
+}
+
 function updatedPrices(ledger, state) {
-  if (needsAllNewCheck(ledger, state)) return state;
+  if (unattachedPages(ledger, state).length) return state;
   // Project the latest evidence without writing on a status read. The next
   // accepted answer persists the correction and reuses the same quotes.
   const records = Object.fromEntries(
     [state.prices.target, ...state.prices.peers].filter((p) => p?.ref).map((p) => [p.asin, p.ref.id])
   );
   const prices = reprice(ledger, state, state.comparison, records, state.clearance);
-  const step = prices.status === 'qualified' ? 'sourcing' : 'pricing';
-  return { ...state, ...resetAssessment(step, '新增历史价，重核停查条件'), prices, priceGaps: {} };
+  const step = prices.status === 'qualified' && state.pages.length && !purchaseGaps({ ...state, prices }).length
+    ? 'sourcing' : 'pricing';
+  const next = { ...state, ...resetAssessment(step, '新增定价证据，重核停查条件'), prices, priceGaps: {} };
+  // A waiting checkout already has a decision. Complete its arithmetic
+  // with the last history in the same projection, without an empty answer.
+  if (state.mode === 'selection' && step === 'sourcing' && state.supply?.action === 'wait_cost' && !prices.missing.length) {
+    const assessment = advance(next, {}, ledger, localRoot);
+    if (assessment.step !== 'closed') Object.assign(next, assessment);
+  }
+  return next;
 }
 
 export function current(state) {
@@ -182,23 +219,12 @@ export function current(state) {
 
 function resetAssessment(step, reason) {
   const reset = {
+    ...Object.fromEntries(researchClaims.map(key => [key, null])),
     step,
     review: null,
-    risk: null,
-    score: null,
     missing: [reason],
-    checks: null,
     refs: [],
-    evidenceRefs: null,
-    judgements: null,
-    researchGaps: null,
-    trafficEvidence: null,
-    keywords: null,
-    mainKeyword: null,
-    brandKeywords: null,
-    bids: null,
-    feedback: null,
-    demand: null,
+    reverseStatus: null,
     outcome: null,
     scopeConfirmed: false,
   };
@@ -234,10 +260,8 @@ function step(state, answer, ledger, root) {
   if (state.step === 'sourcing' && !answer.correct &&
       state.reads?.some((r) => r.tool === 'ops_get_asin_sales_list' && !state.prices.sif))
     throw Error('购买档位补查未决，先核原登记');
-  if (state.pendingComparison && state.step === 'sourcing' && (answer.pages?.length || answer.comparables)) {
-    if (answer.quotes || answer.material) throw Error('先补可比售价，再核采购原件');
-    state = { ...state, step: 'pricing' };
-  }
+  if (state.step === 'sourcing' && !answer.correct && (answer.pages || answer.comparables))
+    throw Error('可比名单已锁，须先按原件说明更正依据');
   const result = advance(state, answer, ledger, root);
   if (state.access) result.access = state.access;
   if (state.terms) result.terms ??= state.terms;
@@ -249,16 +273,17 @@ function advance(state, answer, ledger, root) {
     if (!state.spec || !['pricing', 'sourcing', 'research'].includes(answer.correct) || !required(answer.reason))
       throw Error('纠正范围无效');
     if (
-      (answer.correct === 'sourcing' && state.prices?.status !== 'qualified') ||
+      (answer.correct === 'sourcing' && (state.step === 'pricing' || state.prices?.status !== 'qualified')) ||
       (answer.correct === 'research' && state.supply?.action !== 'continue')
     )
       throw Error('未具备重核前提');
     const reset = resetAssessment(answer.correct, answer.reason);
+    if (answer.correct === 'sourcing' && answer.quotes?.length)
+      return { ...reset, ...advance({ ...state, ...reset }, { ...answer, correct: undefined }, ledger, root) };
     if (answer.correct === 'pricing' && state.prices) reset.priorDraw = state.prices.peers.map((p) => p.asin);
     return reset;
   }
   if (state.step === 'blind' || state.step === 'contrast') return audit(state, answer, ledger, root);
-  if (state.step === 'pricing') state = attachPages(ledger, state, answer);
   if (state.step === 'spec') {
     choose(state.target, answer);
     const { components } = answer;
@@ -277,6 +302,11 @@ function advance(state, answer, ledger, root) {
     return { spec, step: 'pricing', missing: ['分别选定价格与包装参照'] };
   }
   if (state.step === 'pricing') {
+    state = attachPages(ledger, state, answer);
+    if (!state.pages.length) throw Error('采购前须核普通产品词首页并锁定可比名单');
+    const singleTerm = state.pages.length === 1 ? answer.singleTerm ?? state.singleTerm : undefined;
+    if (state.pages.length === 1 && !singleTerm?.trim()) throw Error('补有依据的第二词，没有则说明单词依据 singleTerm');
+    if (answer.quotes || answer.material || answer.capture) throw Error('定价步骤不接收采购原件');
     const rows = comparisonRows(ledger, state);
     const packaging = answer.packaging.map((p) => choose(rows.all.get(p.asin), p).asin);
     const clearance = answer.clearance === true || rows.all.get(state.asin)?.clearance === true;
@@ -288,11 +318,8 @@ function advance(state, answer, ledger, root) {
     const peerRecords = { ...state.peerRecords };
     for (const { asin, ref } of prices.peers)
       if (historyOpened(ledger, ref) && !state.reads?.some((r) => r.id === ref.id)) peerRecords[asin] = ref.id;
-    const pendingComparison = !state.pages.length;
-    if (pendingComparison && (prices.temporary || !prices.options.some((p) => p.kind === 'target')))
-      throw Error('单边提前找货需可靠的成熟目标价，否则先核普通产品词首页');
     const common = {
-      pendingComparison,
+      singleTerm,
       clearance,
       prices,
       priorDraw: undefined,
@@ -304,13 +331,12 @@ function advance(state, answer, ledger, root) {
       extraTerm: state.extraTerm,
       reason: required(answer.reason),
     };
+    if (purchaseGaps({ ...state, prices }).length)
+      return { ...common, step: 'pricing', missing: ['核会改变取样的子体购买档位，限一次'] };
     if (prices.status === 'qualified') {
-      if (answer.quotes || answer.material) throw Error('定价步骤不接收采购原件');
-      if (answer.terms || state.pendingComparison)
+      if (answer.terms)
         return { ...common, ...advance({ ...state, ...common, step: 'sourcing' }, answer, ledger, root) };
-      const missing = ['核实同一可售套装的正常复购结算'];
-      if (pendingComparison) missing.push('补普通产品词首页，核竞品价与包装');
-      return { ...common, step: 'sourcing', missing };
+      return { ...common, step: 'sourcing', missing: ['核实同一可售套装的正常复购结算'] };
     }
     if (prices.missing.length && [prices.target, ...prices.peers].some((p) => p?.status === 'not_requested' &&
         !state.unavailablePrices?.includes(p.asin)))
@@ -318,8 +344,6 @@ function advance(state, answer, ledger, root) {
     if ([prices.target, ...prices.peers].some((p) => p?.status === 'pending'))
       return { ...common, step: 'pricing', missing: ['等待已登记的历史价'] };
     if (prices.status === 'below') {
-      if (!state.priceRetry && !state.sifUnavailable && prices.sifCandidates.length && !prices.peers.length)
-        return { ...common, step: 'pricing', priceRetry: true, missing: ['仅余可能改变取样的购买缺口，可补一次或按现有证据结束'] };
       return { ...common, step: 'closed', outcome: 'below_price', missing: [] };
     }
     if (state.priceRetry) return { ...common, step: 'closed', outcome: 'pending_price', missing: ['定价证据不足'] };
@@ -328,15 +352,7 @@ function advance(state, answer, ledger, root) {
   if (state.step === 'sourcing') {
     if (answer.quotes?.length && !accessReady(state)) throw Error('须先核准商品准入');
     const result = investigate(state, answer, ledger, root);
-    const { facts } = result;
-    const sources = [
-      ...(facts.packageRefs ?? [facts.package?.evidence]),
-      facts.returnEvidence?.source_id,
-      facts.returnEvidence?.missing_leaf_receipt,
-      facts.restriction?.evidence,
-      ...facts.referral.map((f) => f.evidence),
-    ].filter(Boolean);
-    if (sources.some((ref) => ref.day !== state.asOf)) throw Error('费用证据与当前观察日不符');
+    if (feeRefs(result.facts).some((ref) => ref.day !== state.asOf)) throw Error('费用证据与当前观察日不符');
     if (
       result.supply?.selected &&
       (evidenceDay(result.window.start) !== state.asOf || evidenceDay(result.window.end) !== state.asOf)
@@ -365,8 +381,9 @@ export function submit(db, ledger, answer, root = localRoot, batch = null, at = 
   const state = get(db, answer.id, ledger);
   if (!state) throw Error('未知商品');
   if ((state.batch ?? null) !== batch) throw Error('请从所属批次接续');
+  const hash = digest(answer);
   const previous = db.prepare('SELECT decision_hash FROM answers WHERE question=?').get(answer.question);
-  if (previous?.decision_hash === digest(answer)) return state.superseded ? get(db, state.superseded) : state;
+  if (previous?.decision_hash === hash) return state.superseded ? get(db, state.superseded, ledger) : state;
   if (!answer.question || current(state).question !== answer.question || previous) throw Error('问题已变更');
   // A fresh measurement must name its set. Reading an older answer supplies no new evidence.
   const sample = answer.terms?.package;
@@ -376,8 +393,7 @@ export function submit(db, ledger, answer, root = localRoot, batch = null, at = 
   if (replace && (!state.spec || !required(answer.reason))) throw Error('须说明换套装原因');
   // Keep one answer per question. The original factual inputs of the same
   // kit may be carried forward, never the old derived score or signature.
-  const pricing = state.step === 'pricing' || (state.pendingComparison && (answer.pages?.length || answer.comparables));
-  const key = pricing ? 'pricingQuestion' : state.step === 'research' ? 'researchQuestion' : null;
+  const key = state.step === 'pricing' ? 'pricingQuestion' : state.step === 'research' ? 'researchQuestion' : null;
   let applied = answer;
   if (answer.reuse) {
     if (!key || !state[key] || answer.correct || answer.reuse !== state[key]) throw Error('不可复用其他阶段或版本');
@@ -404,42 +420,27 @@ export function submit(db, ledger, answer, root = localRoot, batch = null, at = 
       .prepare('UPDATE cases SET state=?,revision=? WHERE id=? AND revision=?')
       .run(JSON.stringify(result), result.revision, result.id, state.revision);
     if (write.changes !== 1) throw Error('问题已变更');
+    let next;
     if (replace) {
       if (get(db, update.superseded)) throw Error('新规格版本已存在');
-      const next = {
+      const { mode, asin, version, asOf, pages, origin, otherOrigins, target, priceRetry, sifUnavailable, extraTerm, peerRecords } = state;
+      next = createCase(db, {
         id: update.superseded,
-        mode: state.mode,
-        author: context(),
+        mode, asin, version: version + 1, asOf, batch: state.batch, pages, origin, otherOrigins, target,
         authors: result.authors,
-        asin: state.asin,
-        version: state.version + 1,
-        revision: 1,
-        step: 'spec',
-        asOf: state.asOf,
-        batch: state.batch,
-        pages: state.pages,
-        origin: state.origin,
-        otherOrigins: state.otherOrigins,
-        target: state.target,
-        missing: [specQuestion],
-        delivered: false,
         previous: state.id,
-        priceRetry: state.priceRetry,
-        sifUnavailable: state.sifUnavailable,
-        extraTerm: state.extraTerm,
-        reads: state.reads?.map((r) => ({ ...r, version: r.version ?? state.version })),
-        peerRecords: state.peerRecords,
-      };
-      db.prepare('INSERT INTO cases VALUES (?,?,?)').run(next.id, next.revision, JSON.stringify(next));
+        priceRetry, sifUnavailable, extraTerm, peerRecords,
+        reads: state.reads?.map((r) => ({ ...r, version: r.version ?? version })),
+      });
     }
     db.prepare('INSERT INTO answers VALUES (?,?,?,?)').run(
       answer.question,
-      digest(answer),
+      hash,
       JSON.stringify(applied),
       new Date().toISOString()
     );
     db.exec('RELEASE decision');
-    return replace ? get(db, update.superseded) : result;
+    return next ?? result;
   } catch (error) {
     db.exec('ROLLBACK TO decision; RELEASE decision');
     throw error;
