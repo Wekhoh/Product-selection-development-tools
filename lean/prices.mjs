@@ -70,12 +70,11 @@ function effective(series, index, key) {
 }
 
 export function priceHistory(listing, body, asOf, temporary = false) {
-  if (
-    body?.asin !== listing.asin ||
-    (body.dataAsin && body.dataAsin !== listing.asin) ||
-    (body.parentAsin && listing.parent && body.parentAsin !== listing.parent)
-  )
-    throw Error('价格记录与子体或父体不符');
+  if (body?.asin !== listing.asin || (body.dataAsin && body.dataAsin !== listing.asin))
+    throw Error('价格记录与子体不符');
+  // Keep the child's receipt and draw position, but use none of the disputed series.
+  if (body.parentAsin && listing.parent && body.parentAsin !== listing.parent)
+    return { parentConflict: true, selected: null, snapshots: [] };
   const age = listingAge(listing, asOf);
   if (age == null || age < 0 || age <= limits.newcomer_max_age_days !== temporary) return null;
   const { ts, series } = body;

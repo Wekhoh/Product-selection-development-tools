@@ -263,6 +263,19 @@ test('all observed quotes, reliable history and passing prices remain separate t
   assert.equal(selected.ref.id, records[selected.asin]);
   assert.deepEqual(selected.demand.origin, peers[3].origin);
   assert.deepEqual(result.missing, [target.asin, peers[4].asin]);
+  const last = peers[4];
+  const body = { ...history(last, { price: [90, 90, 90] }), dataAsin: last.asin, parentAsin: 'B900000099' };
+  const id = saveReceipt(db, asOf, 'keepa_trend', { asin: last.asin }, body);
+  const settled = priceFromOriginals(db, target, peers, asOf, records, [{ id, tool: 'keepa_trend' }]);
+  assert.deepEqual(settled.peers.map(p => p.asin), result.peers.map(p => p.asin));
+  assert.deepEqual(settled.missing, result.missing);
+  assert.deepEqual(settled.options, result.options);
+  assert.deepEqual(settled.historySummary, result.historySummary);
+  assert.partialDeepStrictEqual(settled.peers.find(p => p.asin === last.asin),
+    { ref: { id }, usd: null, status: 'insufficient', history: { parentConflict: true } });
+  assert.equal(priceHistory(last, { ...body, parentAsin: last.parent }, asOf).selected.medianUsd, 90);
+  assert.throws(() => priceHistory(last, { ...body, dataAsin: target.asin }, asOf), /子体/);
+  assert.throws(() => priceFromOriginals(db, target, peers, asOf, { [target.asin]: id }), /取价对象/);
   const low = scenarios(null, [{ usd: 21.97 }, { usd: 27.99 }]);
   assert.deepEqual(low.historySummary, { count: 2, passing: 0, medianUsd: 24.98 });
   assert.deepEqual(low.options, []);

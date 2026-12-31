@@ -232,7 +232,7 @@ function priceEvidence(r, target) {
     window && '近 ' + policy.pricing_recent_days + ' 天中位价 ' + usd(window.recentUsd),
     window && (window.heavy ? '有大额优惠' : window.couponHistory === 'observed' ? '有优惠'
       : window.couponHistory === 'absent' ? '未见优惠券' : '优惠情况未知'),
-    !window && (statusText[r.status] ?? '缺历史依据'),
+    !window && (r.history?.parentConflict ? '父体冲突，未采用历史价' : statusText[r.status] ?? '缺历史依据'),
     r.history?.snapshots?.filter((s) => !window || (s.boundsUsd && !s.recovered)).map(windowBasis).join('。'),
     purchaseBasis(r.demand),
   ]);
